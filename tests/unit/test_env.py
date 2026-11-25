@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from therapy_notes.utils.env import save_env_value
+from therapy_notes.client.utils.env import save_env_value
 
 
 class TestSaveEnvValue:

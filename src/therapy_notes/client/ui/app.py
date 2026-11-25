@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-import threading
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
@@ -20,11 +19,10 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..audio.recorder import AudioRecorder, RecordingResult
-from ..anonymization.anonymizer import Anonymizer
+from ..audio.recorder import AudioRecorder
 from ..config import config
-from ..notes.generator import NoteGenerator
-from ..transcription.transcriber import Transcriber
+from ..server_api import ServerAPI
+from ..uploader import Callbacks, SessionUploader
 from .setup_window import SetupWindow
 
 _BTN_START = """
@@ -53,7 +51,7 @@ _BTN_STOP = """
 
 
 class _Signals(QObject):
-    """Carries cross-thread signals from the pipeline worker back to the UI."""
+    """Carries cross-thread signals from upload threads back to the UI."""
     status = pyqtSignal(str)
     finished = pyqtSignal(str, str)   # notes text, notes file path
     error = pyqtSignal(str)
@@ -73,12 +71,32 @@ class TherapyNotesApp(QWidget):
         self._running = False
         self._processing_count = 0
 
+        self._signals = _Signals()
+        self._signals.status.connect(self._on_status)
+        self._signals.finished.connect(self._on_done)
+        self._signals.error.connect(self._on_error)
+        self._uploader = SessionUploader(
+            lambda: ServerAPI(config.server_url, config.server_token),
+            Callbacks(
+                status=lambda d, text: self._signals.status.emit(text),
+                done=lambda d, notes, path: self._signals.finished.emit(notes, str(path)),
+                error=lambda d, msg: self._signals.error.emit(msg),
+            ),
+            keep_local_audio=config.keep_local_audio,
+        )
+
         self._tick_timer = QTimer()
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._tick)
 
         self._build_ui()
         self._check_config()
+        # Finish any uploads interrupted by a network outage or app restart.
+        resumed = self._uploader.resume_all(config.sessions_dir)
+        if resumed:
+            self._processing_count += len(resumed)
+            self._progress.setVisible(True)
+            self._status_lbl.setText(f"Resuming {len(resumed)} unfinished session(s)...")
 
     # ── UI construction ───────────────────────────────────────────────────────
 
@@ -182,68 +200,22 @@ class TherapyNotesApp(QWidget):
         self._couples_cb.setEnabled(True)
         self._timer_lbl.setText(self._fmt(0))
         self._progress.setVisible(True)
-        self._status_lbl.setText("Processing in background...")
+        self._status_lbl.setText("Uploading to notes server...")
         self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
 
-        couples = self._couples_cb.isChecked()
-        signals = _Signals()
-        signals.status.connect(self._on_status)
-        signals.finished.connect(self._on_done)
-        signals.error.connect(self._on_error)
-        threading.Thread(
-            target=self._run_pipeline,
-            args=(recording, signals, couples),
-            daemon=True,
-        ).start()
+        tracks = [recording.therapist_path]
+        if recording.client_path is not None:
+            tracks.append(recording.client_path)
+        try:
+            self._uploader.enqueue(recording.session_dir, tracks, self._couples_cb.isChecked())
+        except Exception as exc:  # noqa: BLE001 — audio stays on disk either way
+            self._on_error(f"Could not queue upload: {exc}")
 
     def _tick(self) -> None:
         self._elapsed += 1
         self._timer_lbl.setText(self._fmt(self._elapsed))
         if self._elapsed >= self._total_seconds:
             self._stop_session()
-
-    # ── Processing pipeline (background thread) ───────────────────────────────
-
-    def _run_pipeline(self, recording: RecordingResult, signals: _Signals, couples: bool = False) -> None:
-        session_dir = recording.session_dir
-        try:
-            t = Transcriber(config.whisper_model)
-            if recording.client_path is not None:
-                signals.status.emit("Transcribing audio (therapist + client)...")
-                transcript = t.transcribe_two_speakers(
-                    recording.therapist_path, recording.client_path
-                )
-            else:
-                signals.status.emit("Transcribing audio — this may take a few minutes...")
-                transcript = t.transcribe(recording.therapist_path)
-
-            raw_path = session_dir / "transcript_raw.txt"
-            raw_path.write_text(transcript, encoding="utf-8")
-
-            local_only = config.ai_provider == "ollama"
-            if local_only:
-                notes_input = transcript
-            else:
-                signals.status.emit("Anonymizing transcript...")
-                notes_input = Anonymizer().anonymize(transcript)
-                (session_dir / "transcript_anon.txt").write_text(notes_input, encoding="utf-8")
-
-            if config.delete_raw_transcript:
-                raw_path.unlink(missing_ok=True)
-            if config.delete_audio_after_transcription:
-                recording.therapist_path.unlink(missing_ok=True)
-                if recording.client_path:
-                    recording.client_path.unlink(missing_ok=True)
-
-            signals.status.emit("Generating SOAP notes...")
-            notes = NoteGenerator(couples=couples, anonymized=not local_only).generate(notes_input)
-            notes_path = session_dir / "notes.txt"
-            notes_path.write_text(notes, encoding="utf-8")
-
-            signals.finished.emit(notes, str(notes_path))
-
-        except Exception as exc:  # noqa: BLE001
-            signals.error.emit(str(exc))
 
     # ── Slot handlers (main thread) ───────────────────────────────────────────
 
@@ -271,7 +243,7 @@ class TherapyNotesApp(QWidget):
         if self._running:
             self._status_lbl.setText(self._recording_status())
         else:
-            self._status_lbl.setText(f"Error: {message}")
+            self._status_lbl.setText(f"Error: {message[:120]}")
             self._status_lbl.setStyleSheet("color: #e74c3c; font-size: 12px;")
         print(f"[error] {message}")
 

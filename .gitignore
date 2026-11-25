@@ -1,8 +1,10 @@
 # ── Environment & secrets ─────────────────────────────────────────────────────
 .env
 
-# ── Sessions — contain PHI, never commit ──────────────────────────────────────
+# ── Sessions / server data — contain PHI, never commit ────────────────────────
 sessions/
+server_data/
+.env.server
 !sessions/.gitkeep
 
 # ── Python / UV ───────────────────────────────────────────────────────────────

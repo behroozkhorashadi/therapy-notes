@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from therapy_notes.audio.devices import find_device
+from therapy_notes.client.audio.devices import find_device
 
 
 def _dev(name: str, inputs: int = 0, outputs: int = 0) -> dict:
@@ -14,7 +14,7 @@ def _dev(name: str, inputs: int = 0, outputs: int = 0) -> dict:
 
 
 def _patch(devices):
-    return patch("therapy_notes.audio.devices.sd.query_devices", return_value=devices)
+    return patch("therapy_notes.client.audio.devices.sd.query_devices", return_value=devices)
 
 
 class TestFindDevice:

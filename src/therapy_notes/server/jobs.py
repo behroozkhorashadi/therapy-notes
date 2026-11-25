@@ -1,0 +1,186 @@
+"""SQLite-backed job store. Survives restarts; jobs left 'running' are re-queued."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+QUEUED, RUNNING, DONE, ERROR = "queued", "running", "done", "error"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class Job:
+    id: str
+    user_id: str
+    status: str
+    stage: str
+    error: str | None
+    couples: bool
+    tracks: list[str]
+    created_at: str
+    updated_at: str
+
+    def public(self) -> dict:
+        return {
+            "job_id": self.id,
+            "status": self.status,
+            "stage": self.stage,
+            "error": self.error,
+            "couples": self.couples,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+class JobStore:
+    def __init__(self, data_dir: Path) -> None:
+        self.jobs_dir = data_dir / "jobs"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(data_dir / "jobs.sqlite3", check_same_thread=False)
+        self._db.execute(
+            """CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, user_id TEXT NOT NULL, status TEXT NOT NULL,
+                stage TEXT NOT NULL, error TEXT, couples INTEGER NOT NULL,
+                tracks TEXT NOT NULL, result TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+        )
+        self._db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
+        self._db.commit()
+        self._cv = threading.Condition(self._lock)
+
+    def job_dir(self, job_id: str) -> Path:
+        return self.jobs_dir / job_id
+
+    def create(self, user_id: str, couples: bool, track_names: list[str]) -> Job:
+        job_id = uuid.uuid4().hex
+        self.job_dir(job_id).mkdir(mode=0o700)
+        now = _now()
+        with self._cv:
+            self._db.execute(
+                "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (job_id, user_id, "uploading", "uploading", None, int(couples),
+                 json.dumps(track_names), None, now, now),
+            )
+            self._db.commit()
+        return self.get(job_id)  # type: ignore[return-value]
+
+    def enqueue(self, job_id: str) -> None:
+        with self._cv:
+            self._db.execute(
+                "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE id=?",
+                (QUEUED, QUEUED, _now(), job_id),
+            )
+            self._db.commit()
+            self._cv.notify_all()
+
+    def _row(self, row) -> Job | None:
+        if row is None:
+            return None
+        return Job(row[0], row[1], row[2], row[3], row[4], bool(row[5]), json.loads(row[6]), row[8], row[9])
+
+    _COLS = "id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at"
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            row = self._db.execute(f"SELECT {self._COLS} FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return self._row(row)
+
+    def get_for_user(self, job_id: str, user_id: str) -> Job | None:
+        """Jobs are only visible to the user who created them."""
+        job = self.get(job_id)
+        return job if job and job.user_id == user_id else None
+
+    def result(self, job_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT result FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    def claim_next(self, timeout: float | None = None) -> Job | None:
+        """Atomically move the oldest queued job to running."""
+        with self._cv:
+            while True:
+                row = self._db.execute(
+                    f"SELECT {self._COLS} FROM jobs WHERE status=? ORDER BY created_at LIMIT 1", (QUEUED,)
+                ).fetchone()
+                if row:
+                    self._db.execute(
+                        "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE id=?",
+                        (RUNNING, "starting", _now(), row[0]),
+                    )
+                    self._db.commit()
+                    job = self._row(row)
+                    job.status = RUNNING
+                    return job
+                if not self._cv.wait(timeout):
+                    return None
+
+    def set_stage(self, job_id: str, stage: str) -> None:
+        with self._lock:
+            self._db.execute("UPDATE jobs SET stage=?, updated_at=? WHERE id=?", (stage, _now(), job_id))
+            self._db.commit()
+
+    def finish(self, job_id: str, result: dict) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE jobs SET status=?, stage=?, result=?, updated_at=? WHERE id=?",
+                (DONE, DONE, json.dumps(result), _now(), job_id),
+            )
+            self._db.commit()
+
+    def fail(self, job_id: str, error: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE jobs SET status=?, stage=?, error=?, updated_at=? WHERE id=?",
+                (ERROR, ERROR, error, _now(), job_id),
+            )
+            self._db.commit()
+
+    def delete(self, job_id: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+            self._db.commit()
+        shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+
+    def recover(self) -> int:
+        """On startup: re-queue interrupted jobs, drop half-uploaded ones."""
+        with self._cv:
+            n = self._db.execute(
+                "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE status=?",
+                (QUEUED, QUEUED, _now(), RUNNING),
+            ).rowcount
+            stale = [r[0] for r in self._db.execute("SELECT id FROM jobs WHERE status='uploading'")]
+            self._db.execute("DELETE FROM jobs WHERE status='uploading'")
+            self._db.commit()
+            self._cv.notify_all()
+        for job_id in stale:
+            shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+        return n
+
+    def purge_older_than(self, days: int) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._lock:
+            ids = [r[0] for r in self._db.execute(
+                "SELECT id FROM jobs WHERE status IN (?,?) AND updated_at < ?", (DONE, ERROR, cutoff))]
+        for job_id in ids:
+            self.delete(job_id)
+        return len(ids)
+
+    def queue_length(self) -> int:
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM jobs WHERE status IN (?,?)", (QUEUED, RUNNING)
+            ).fetchone()[0]
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()

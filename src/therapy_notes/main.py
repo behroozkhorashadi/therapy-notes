@@ -1,7 +1,7 @@
-from .ui.app import run
-
-
 def main() -> None:
+    """Launch the client app (therapist's machine)."""
+    from .client.ui.app import run
+
     run()
 
 

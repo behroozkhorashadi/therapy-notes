@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from therapy_notes.ui.setup_window import _word_match, _do_update
+from therapy_notes.client.ui.setup_window import _word_match, _do_update
 
 
 # ── _word_match ───────────────────────────────────────────────────────────────
@@ -56,16 +56,16 @@ class TestDoUpdateRepoRoot:
     """Verify that _do_update runs git in the actual project root."""
 
     def test_repo_root_has_git_dir(self):
-        """parents[3] from setup_window.py resolves to the repo root."""
-        from therapy_notes.ui import setup_window
-        repo_root = Path(setup_window.__file__).parents[3]
+        """parents[4] from setup_window.py resolves to the repo root."""
+        from therapy_notes.client.ui import setup_window
+        repo_root = Path(setup_window.__file__).parents[4]
         assert (repo_root / ".git").exists(), (
             f"Expected .git at {repo_root} — parents index may be wrong"
         )
 
     def test_git_pull_cwd_is_repo_root(self):
         """subprocess.run is called with cwd pointing inside a git repository."""
-        from therapy_notes.ui.setup_window import _UpdateSignals
+        from therapy_notes.client.ui.setup_window import _UpdateSignals
 
         captured: list[Path] = []
 
@@ -78,7 +78,7 @@ class TestDoUpdateRepoRoot:
             return m
 
         sigs = _UpdateSignals()
-        with patch("therapy_notes.ui.setup_window.subprocess.run", side_effect=fake_run):
+        with patch("therapy_notes.client.ui.setup_window.subprocess.run", side_effect=fake_run):
             _do_update(sigs)
 
         assert captured, "subprocess.run was never called"
@@ -89,7 +89,7 @@ class TestDoUpdateRepoRoot:
 
     def test_already_up_to_date_emits_ok(self):
         """'Already up to date.' stdout triggers the ok signal."""
-        from therapy_notes.ui.setup_window import _UpdateSignals
+        from therapy_notes.client.ui.setup_window import _UpdateSignals
 
         received: list[str] = []
 
@@ -103,14 +103,14 @@ class TestDoUpdateRepoRoot:
             m.stderr = ""
             return m
 
-        with patch("therapy_notes.ui.setup_window.subprocess.run", side_effect=fake_run):
+        with patch("therapy_notes.client.ui.setup_window.subprocess.run", side_effect=fake_run):
             _do_update(sigs)
 
         assert received == ["Already up to date."]
 
     def test_git_pull_failure_emits_error(self):
         """A non-zero git exit code triggers the error signal."""
-        from therapy_notes.ui.setup_window import _UpdateSignals
+        from therapy_notes.client.ui.setup_window import _UpdateSignals
 
         errors: list[str] = []
         sigs = _UpdateSignals()
@@ -123,7 +123,7 @@ class TestDoUpdateRepoRoot:
             m.stderr = "not a git repository"
             return m
 
-        with patch("therapy_notes.ui.setup_window.subprocess.run", side_effect=fake_run):
+        with patch("therapy_notes.client.ui.setup_window.subprocess.run", side_effect=fake_run):
             _do_update(sigs)
 
         assert errors and "not a git repository" in errors[0]

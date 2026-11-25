@@ -17,7 +17,7 @@ import numpy as np
 import sounddevice as sd
 import scipy.io.wavfile as wavfile
 
-from therapy_notes.audio.devices import find_device
+from therapy_notes.client.audio.devices import find_device
 
 SAMPLE_RATE = 16_000
 RECORD_SECONDS = 4

@@ -1,0 +1,350 @@
+"""End-to-end API behavior with deterministic model stand-ins."""
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import time
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from therapy_notes.server.api import create_app
+from therapy_notes.server.jobs import JobStore
+from tests.conftest import (
+    AUTH_A,
+    AUTH_B,
+    CLIENT_HZ,
+    THERAPIST_HZ,
+    FailingEmbedder,
+    FakeNotes,
+    conversation,
+    enrollment_audio,
+    make_services,
+    silence,
+)
+
+SESSION = [(CLIENT_HZ, 4), (THERAPIST_HZ, 4), (CLIENT_HZ, 4), (THERAPIST_HZ, 4)]
+
+
+def _enroll(c, wav, auth=AUTH_A, voice=THERAPIST_HZ, name="Dr. T", replace=None):
+    data = {"display_name": name}
+    if replace is not None:
+        data["replace"] = str(replace).lower()
+    path = wav(f"enroll-{voice[0]}.wav", enrollment_audio(voice))
+    with path.open("rb") as fh:
+        return c.post("/v1/profile/enroll", headers=auth, files={"audio": ("e.wav", fh)}, data=data)
+
+
+def _submit(c, paths, auth=AUTH_A, couples=False):
+    handles = [p.open("rb") for p in paths]
+    try:
+        r = c.post("/v1/jobs", headers=auth, files=[("audio", (p.name, h)) for p, h in zip(paths, handles)],
+                   data={"couples": str(couples).lower()})
+    finally:
+        for h in handles:
+            h.close()
+    assert r.status_code == 202, r.text
+    return r.json()["job_id"]
+
+
+def _wait(c, job_id, auth=AUTH_A, timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = c.get(f"/v1/jobs/{job_id}", headers=auth).json()
+        if s["status"] in ("done", "error"):
+            r = c.get(f"/v1/jobs/{job_id}/result", headers=auth)
+            return r.json()
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def _labels_for(result, hz: str) -> set[str]:
+    return {t["speaker"]["kind"] for t in result["turns"] if hz in t["text"]}
+
+
+# ── Auth ──────────────────────────────────────────────────────────────────────
+
+
+def test_requires_token(client):
+    assert client.get("/v1/health").status_code == 401
+    assert client.get("/v1/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/v1/health", headers=AUTH_A).json()["user_id"] == "therapist"
+
+
+# ── Enrollment lifecycle ──────────────────────────────────────────────────────
+
+
+def test_enroll_get_replace_delete(client, wav):
+    assert client.get("/v1/profile", headers=AUTH_A).status_code == 404
+
+    r = _enroll(client, wav)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["display_name"] == "Dr. T" and body["version"] == 1 and body["replaced"] is False
+    assert body["embedding_model"] == "test/spectral-embedder"
+    assert "embeddings" not in body and "centroid" not in body
+
+    # Re-enrolling without replace=true is refused.
+    r = _enroll(client, wav)
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "profile_exists"
+
+    r = _enroll(client, wav, name="Dr. Renamed", replace=True)
+    assert r.status_code == 200 and r.json()["version"] == 2 and r.json()["replaced"] is True
+    assert client.get("/v1/profile", headers=AUTH_A).json()["display_name"] == "Dr. Renamed"
+
+    assert client.delete("/v1/profile", headers=AUTH_A).status_code == 204
+    assert client.get("/v1/profile", headers=AUTH_A).status_code == 404
+    assert client.delete("/v1/profile", headers=AUTH_A).status_code == 404
+
+
+def test_bad_enrollment_returns_reason_and_keeps_old_profile(client, wav):
+    _enroll(client, wav)
+    path = wav("quiet.wav", silence(30))
+    with path.open("rb") as fh:
+        r = client.post("/v1/profile/enroll", headers=AUTH_A, files={"audio": ("q.wav", fh)},
+                        data={"replace": "true"})
+    assert r.status_code == 422
+    assert r.json()["detail"]["error"] == "not_enough_speech"
+    assert client.get("/v1/profile", headers=AUTH_A).json()["version"] == 1
+
+
+def test_enrollment_rejects_non_audio(client):
+    r = client.post("/v1/profile/enroll", headers=AUTH_A, files={"audio": ("x.wav", b"not audio")})
+    assert r.status_code == 415
+
+
+def test_enrollment_audio_not_retained(client, wav):
+    _enroll(client, wav)
+    data_dir = client.services.config.data_dir
+    audio_like = [p for p in data_dir.rglob("*") if p.suffix in (".wav", ".flac", ".ogg", ".audio")]
+    assert audio_like == []
+
+
+def test_enrollment_does_not_use_job_queue(client, wav):
+    _enroll(client, wav)
+    assert client.jobs.queue_length() == 0
+    assert client.services.notes.calls == []
+
+
+# ── Automatic use on ordinary requests ────────────────────────────────────────
+
+
+def test_jobs_use_profile_automatically(client, wav):
+    _enroll(client, wav)
+    for _ in range(2):  # every request, no extra setup
+        job = _submit(client, [wav("s.wav", conversation(SESSION))])
+        res = _wait(client, job)
+        ident = res["speaker_identification"]
+        assert ident["status"] == "ok"
+        assert ident["profile"]["display_name"] == "Dr. T"
+        assert _labels_for(res, "hz250") <= {"enrolled", "unknown"} and "enrolled" in _labels_for(res, "hz250")
+        assert _labels_for(res, "hz650") <= {"other", "unknown"} and "other" in _labels_for(res, "hz650")
+        assert res["notes"] == "NOTES for Dr. T"
+
+
+def test_llm_input_is_speaker_labeled(client, wav):
+    _enroll(client, wav)
+    _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    call = client.services.notes.calls[-1]
+    assert call["enrolled_name"] == "Dr. T" and call["id_status"] == "ok"
+    lines = call["transcript"].split("\n\n")
+    assert any(line.split("] ", 1)[1].startswith("Dr. T: hz250") for line in lines)
+    assert any(line.split("] ", 1)[1].startswith("Other person A: hz650") for line in lines)
+
+
+def test_two_tracks_labels_follow_voice_not_track(client, wav):
+    """Therapist on the 'client' track: the label follows the voice."""
+    _enroll(client, wav)
+    t0 = wav("a.wav", conversation([(CLIENT_HZ, 5), (None, 5)]))
+    t1 = wav("b.wav", conversation([(None, 5), (THERAPIST_HZ, 5)]))
+    res = _wait(client, _submit(client, [t0, t1]))
+    assert {t["track"] for t in res["turns"] if t["speaker"]["kind"] == "enrolled"} == {1}
+    assert {t["track"] for t in res["turns"] if t["speaker"]["kind"] == "other"} == {0}
+
+
+def test_no_profile_gives_unknown_not_other(client, wav):
+    res = _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    assert res["speaker_identification"]["status"] == "no_profile"
+    assert {t["speaker"]["kind"] for t in res["turns"]} == {"unknown"}
+    assert client.services.notes.calls[-1]["id_status"] == "no_profile"
+
+
+def test_incompatible_profile_is_not_used(client, wav):
+    _enroll(client, wav)
+    path = client.services.config.data_dir / "profiles" / "therapist.json"
+    data = json.loads(path.read_text())
+    data["embedding_model"] = "speechbrain/some-older-model"
+    path.write_text(json.dumps(data))
+    res = _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    ident = res["speaker_identification"]
+    assert ident["status"] == "incompatible_profile"
+    assert {t["speaker"]["kind"] for t in res["turns"]} == {"unknown"}
+    assert client.get("/v1/profile", headers=AUTH_A).json()["compatible"] is False
+
+
+def test_corrupt_profile_reported_and_fixable(client, wav):
+    path = client.services.config.data_dir / "profiles" / "therapist.json"
+    path.write_text("garbage")
+    res = _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    assert res["speaker_identification"]["status"] == "profile_error"
+    assert _enroll(client, wav).status_code in (200, 201)  # re-enrollment repairs it
+
+
+def test_model_failure_gives_unknown(server_config, wav):
+    services = make_services(server_config)
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs)) as c:
+        _enroll(c, wav)
+        services.embedder = FailingEmbedder()
+        res = _wait(c, _submit(c, [wav("s.wav", conversation(SESSION))]))
+    assert res["speaker_identification"]["status"] == "embedding_failed"
+    assert {t["speaker"]["kind"] for t in res["turns"]} == {"unknown"}
+
+
+def test_predictions_never_modify_profile(client, wav):
+    _enroll(client, wav)
+    path = client.services.config.data_dir / "profiles" / "therapist.json"
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    for _ in range(3):
+        _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+
+
+def test_replaced_profile_used_by_next_job(client, wav):
+    _enroll(client, wav)
+    _enroll(client, wav, voice=CLIENT_HZ, name="Swapped", replace=True)  # now "therapist" sounds like 650 Hz
+    res = _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    assert res["speaker_identification"]["profile"]["version"] == 2
+    assert "enrolled" in _labels_for(res, "hz650")
+    assert "enrolled" not in _labels_for(res, "hz250")
+
+
+def test_deleted_profile_falls_back_to_unknown(client, wav):
+    _enroll(client, wav)
+    client.delete("/v1/profile", headers=AUTH_A)
+    res = _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    assert res["speaker_identification"]["status"] == "no_profile"
+
+
+# ── Isolation & concurrency ───────────────────────────────────────────────────
+
+
+def test_identity_isolation_between_users(client, wav):
+    _enroll(client, wav, auth=AUTH_A, voice=THERAPIST_HZ, name="Dr. A")
+    job_b = _submit(client, [wav("s.wav", conversation(SESSION))], auth=AUTH_B)
+    res_b = _wait(client, job_b, auth=AUTH_B)
+    # User B has no profile: A's profile must not leak into B's job.
+    assert res_b["speaker_identification"]["status"] == "no_profile"
+    # And B can't see A's profile or jobs.
+    assert client.get("/v1/profile", headers=AUTH_B).status_code == 404
+    job_a = _submit(client, [wav("s2.wav", conversation(SESSION))], auth=AUTH_A)
+    assert client.get(f"/v1/jobs/{job_a}", headers=AUTH_B).status_code == 404
+    assert client.get(f"/v1/jobs/{job_a}/result", headers=AUTH_B).status_code == 404
+    assert client.delete(f"/v1/jobs/{job_a}", headers=AUTH_B).status_code == 404
+
+
+def test_concurrent_jobs_from_two_enrolled_users(client, wav):
+    _enroll(client, wav, auth=AUTH_A, voice=THERAPIST_HZ, name="Dr. A")
+    _enroll(client, wav, auth=AUTH_B, voice=CLIENT_HZ, name="Dr. B")
+    audio = conversation(SESSION)
+    paths = [wav(f"s{i}.wav", audio) for i in range(6)]
+    auths = [AUTH_A, AUTH_B] * 3
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        job_ids = list(pool.map(lambda pa: _submit(client, [pa[0]], auth=pa[1]), zip(paths, auths)))
+    for job_id, auth in zip(job_ids, auths):
+        res = _wait(client, job_id, auth=auth)
+        mine, theirs = ("hz250", "hz650") if auth is AUTH_A else ("hz650", "hz250")
+        name = "Dr. A" if auth is AUTH_A else "Dr. B"
+        assert res["speaker_identification"]["profile"]["display_name"] == name
+        assert "enrolled" in _labels_for(res, mine) and "enrolled" not in _labels_for(res, theirs)
+
+
+def test_embedding_model_loaded_once_and_reused(client, wav):
+    """Services hold one embedder for all requests (no per-request reload)."""
+    emb = client.services.embedder
+    _enroll(client, wav)
+    _wait(client, _submit(client, [wav("s.wav", conversation(SESSION))]))
+    _wait(client, _submit(client, [wav("t.wav", conversation(SESSION))]))
+    assert client.services.embedder is emb and emb.calls >= 3
+
+
+# ── Persistence across restarts ───────────────────────────────────────────────
+
+
+def test_profile_and_queue_survive_restart(server_config, wav):
+    services = make_services(server_config)
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs, run_worker=False)) as c:
+        assert _enroll(c, wav).status_code == 201
+        pending = _submit(c, [wav("s.wav", conversation(SESSION))])  # queued, no worker
+    jobs.close()
+
+    # "Restart": brand-new services, stores, and app on the same data dir.
+    services2 = make_services(server_config, notes=FakeNotes())
+    jobs2 = JobStore(server_config.data_dir)
+    with TestClient(create_app(services2, jobs2)) as c2:
+        assert c2.get("/v1/profile", headers=AUTH_A).json()["display_name"] == "Dr. T"
+        res = _wait(c2, pending)  # the pre-restart job is processed after restart
+        assert res["speaker_identification"]["status"] == "ok"
+        res2 = _wait(c2, _submit(c2, [wav("t.wav", conversation(SESSION))]))
+        assert "enrolled" in _labels_for(res2, "hz250")
+    jobs2.close()
+
+
+def test_interrupted_running_job_is_requeued(server_config, wav):
+    services = make_services(server_config)
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs, run_worker=False)) as c:
+        job_id = _submit(c, [wav("s.wav", conversation(SESSION))])
+        assert jobs.claim_next(timeout=0).id == job_id  # simulate crash mid-job
+    jobs.close()
+    jobs2 = JobStore(server_config.data_dir)
+    with TestClient(create_app(make_services(server_config), jobs2)) as c2:
+        assert _wait(c2, job_id)["status"] == "done"
+    jobs2.close()
+
+
+# ── Job lifecycle & retention ─────────────────────────────────────────────────
+
+
+def test_job_audio_deleted_after_processing(client, wav):
+    job = _submit(client, [wav("s.wav", conversation(SESSION))])
+    _wait(client, job)
+    assert list(client.jobs.job_dir(job).iterdir()) == []
+
+
+def test_result_not_ready_and_delete(client, wav, monkeypatch):
+    job = _submit(client, [wav("s.wav", conversation(SESSION))])
+    _wait(client, job)
+    assert client.delete(f"/v1/jobs/{job}", headers=AUTH_A).status_code == 204
+    assert client.get(f"/v1/jobs/{job}", headers=AUTH_A).status_code == 404
+
+
+def test_job_failure_reported(server_config, wav):
+    class BrokenNotes(FakeNotes):
+        def generate(self, *a, **k):
+            raise RuntimeError("ollama down")
+
+    services = make_services(server_config, notes=BrokenNotes())
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs)) as c:
+        res = _wait(c, _submit(c, [wav("s.wav", conversation(SESSION))]))
+    assert res["detail"]["error"] == "job_failed"
+    assert "ollama down" in res["detail"]["message"]
+
+
+def test_bad_uploads(client, wav):
+    r = client.post("/v1/jobs", headers=AUTH_A, files=[("audio", ("x.wav", b"nope"))])
+    assert r.status_code == 415
+    files = [("audio", (f"{i}.wav", wav(f"{i}.wav", silence(1)).read_bytes())) for i in range(5)]
+    assert client.post("/v1/jobs", headers=AUTH_A, files=files).status_code == 422
+
+
+def test_transcribe_test_endpoint(client, wav):
+    _enroll(client, wav)
+    with wav("mic.wav", conversation([(THERAPIST_HZ, 5)])).open("rb") as fh:
+        res = client.post("/v1/transcribe-test", headers=AUTH_A, files={"audio": ("m.wav", fh)}).json()
+    assert res["notes"] is None
+    assert {t["speaker"]["label"] for t in res["turns"]} == {"Dr. T"}
