@@ -28,6 +28,7 @@ class Job:
     tracks: list[str]
     created_at: str
     updated_at: str
+    session_date: str | None = None
 
     def public(self) -> dict:
         return {
@@ -36,6 +37,7 @@ class Job:
             "stage": self.stage,
             "error": self.error,
             "couples": self.couples,
+            "session_date": self.session_date,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -55,21 +57,26 @@ class JobStore:
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
         )
         self._db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
+        cols = {r[1] for r in self._db.execute("PRAGMA table_info(jobs)")}
+        if "session_date" not in cols:  # added after the first release
+            self._db.execute("ALTER TABLE jobs ADD COLUMN session_date TEXT")
         self._db.commit()
         self._cv = threading.Condition(self._lock)
 
     def job_dir(self, job_id: str) -> Path:
         return self.jobs_dir / job_id
 
-    def create(self, user_id: str, couples: bool, track_names: list[str]) -> Job:
+    def create(self, user_id: str, couples: bool, track_names: list[str],
+               session_date: str | None = None) -> Job:
         job_id = uuid.uuid4().hex
         self.job_dir(job_id).mkdir(mode=0o700)
         now = _now()
         with self._cv:
             self._db.execute(
-                "INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO jobs (id,user_id,status,stage,error,couples,tracks,result,"
+                "created_at,updated_at,session_date) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, user_id, "uploading", "uploading", None, int(couples),
-                 json.dumps(track_names), None, now, now),
+                 json.dumps(track_names), None, now, now, session_date),
             )
             self._db.commit()
         return self.get(job_id)  # type: ignore[return-value]
@@ -86,9 +93,10 @@ class JobStore:
     def _row(self, row) -> Job | None:
         if row is None:
             return None
-        return Job(row[0], row[1], row[2], row[3], row[4], bool(row[5]), json.loads(row[6]), row[8], row[9])
+        return Job(row[0], row[1], row[2], row[3], row[4], bool(row[5]), json.loads(row[6]), row[8], row[9],
+                   row[10])
 
-    _COLS = "id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at"
+    _COLS = "id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at,session_date"
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:

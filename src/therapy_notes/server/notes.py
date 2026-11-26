@@ -58,8 +58,18 @@ header fields as "___________" unless they are stated in the transcript.
 - Use "[not addressed this session]" for sections with no relevant content.
 - Use "[unclear from recording]" when the transcript is garbled or ambiguous.
 - Preserve the template's structure and formatting exactly — only fill in the blank areas.
-- Risk assessment fields (suicidal/homicidal ideation) must always be completed. \
-If not mentioned in the session, write "Denied — not reported in session."
+- Risk assessment (suicidal/homicidal ideation): if it is discussed, record what \
+was said and tick the matching box. Tick "Denied" only if the client explicitly \
+denies it. If it is not discussed, leave the boxes unticked and write \
+"Not assessed this session" as the details.
+- The recording is audio only. Do not describe appearance, dress, grooming, \
+eye contact, posture, facial expressions, crying, or body movements unless the \
+therapist describes them aloud in the transcript. Otherwise write \
+"Not observable (audio-only recording)" in those fields.
+- Describe affect only from what the client says about their feelings.
+- Write a mood rating only if a number is said in the session; otherwise write \
+"Not rated in session".
+- Leave the Date and Duration fields as they are; they are filled in automatically.
 - Output only the completed note: no preamble, no closing remarks, no <template> tags.
 """
 
@@ -78,8 +88,18 @@ header fields as "___________" unless they are stated in the transcript.
 - Use "[not addressed this session]" for sections with no relevant content.
 - Use "[unclear from recording]" when the transcript is garbled or ambiguous.
 - Preserve the template's structure and formatting exactly — only fill in the blank areas.
-- Risk assessment fields must be completed for each partner. If not mentioned in \
-the session, write "Denied — not reported in session."
+- Risk assessment for each partner: if it is discussed, record what was said and \
+tick the matching box. Tick "Denied" only if that partner explicitly denies it. \
+If it is not discussed, leave the boxes unticked and write "Not assessed this \
+session" as the details.
+- The recording is audio only. Do not describe appearance, dress, grooming, \
+eye contact, posture, facial expressions, crying, or body movements unless the \
+therapist describes them aloud in the transcript. Otherwise write \
+"Not observable (audio-only recording)" in those fields.
+- Describe affect only from what the client says about their feelings.
+- Write a mood rating only if a number is said in the session; otherwise write \
+"Not rated in session".
+- Leave the Date and Duration fields as they are; they are filled in automatically.
 - Output only the completed note: no preamble, no closing remarks, no <template> tags.
 """
 
@@ -126,12 +146,18 @@ class NoteGenerator:
         self._templates = {False: template_file, True: couples_template_file}
         self._timeout = timeout_s
 
+    def template_text(self, couples: bool) -> str:
+        return self._templates[couples].read_text()
+
+    def fits(self, text: str, max_tokens: int) -> bool:
+        return estimate_tokens(text) + max_tokens <= self._num_ctx
+
     def build_messages(self, transcript: str, *, couples: bool, enrolled_name: str, id_status: str) -> list[dict]:
-        template = self._templates[couples].read_text()
+        template = self.template_text(couples)
         system = build_system_prompt(couples=couples, enrolled_name=enrolled_name, id_status=id_status)
         user = build_user_prompt(transcript, template)
-        needed = estimate_tokens(system + user) + self._max_out
-        if needed > self._num_ctx:
+        if not self.fits(system + user, self._max_out):
+            needed = estimate_tokens(system + user) + self._max_out
             raise ContextOverflowError(
                 f"Transcript needs ~{needed} tokens but OLLAMA_NUM_CTX is {self._num_ctx}. "
                 "Raise OLLAMA_NUM_CTX (and check memory) rather than truncating the session."
@@ -140,23 +166,25 @@ class NoteGenerator:
 
     def generate(self, transcript: str, *, couples: bool, enrolled_name: str, id_status: str) -> str:
         messages = self.build_messages(transcript, couples=couples, enrolled_name=enrolled_name, id_status=id_status)
+        return self.chat(messages, max_tokens=self._max_out)
+
+    def chat(self, messages: list[dict], *, max_tokens: int, json_schema: dict | None = None) -> str:
         # Native API: the OpenAI-compatible endpoint can't set num_ctx, and the
         # Ollama default context silently truncates long transcripts.
-        resp = httpx.post(
-            f"{self._url}/api/chat",
-            json={
-                "model": self.model,
-                "messages": messages,
-                "stream": False,
-                "keep_alive": "2m",
-                "options": {
-                    "num_ctx": self._num_ctx,
-                    "num_predict": self._max_out,
-                    "temperature": 0.2,
-                },
+        body = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "keep_alive": "2m",  # stays loaded for the review pass that follows
+            "options": {
+                "num_ctx": self._num_ctx,
+                "num_predict": max_tokens,
+                "temperature": 0.0 if json_schema else 0.2,
             },
-            timeout=self._timeout,
-        )
+        }
+        if json_schema:
+            body["format"] = json_schema  # Ollama structured output
+        resp = httpx.post(f"{self._url}/api/chat", json=body, timeout=self._timeout)
         resp.raise_for_status()
         data = resp.json()
         if data.get("done_reason") == "length":

@@ -146,11 +146,26 @@ class FakeNotes:
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.review_calls: list = []
+        self.review_reply = None
 
     def generate(self, transcript, *, couples, enrolled_name, id_status):
         self.calls.append(dict(transcript=transcript, couples=couples,
                                enrolled_name=enrolled_name, id_status=id_status))
         return f"NOTES for {enrolled_name}"
+
+    def template_text(self, couples):
+        return "NOTE\nClient ID : ___\n━━━━\nSUMMARY\n━━━━\nSummary:\n"
+
+    def fits(self, text, max_tokens):
+        return True
+
+    def chat(self, messages, *, max_tokens, json_schema=None):
+        """Evidence check: no excerpt supports anything unless a test sets ``review_reply``."""
+        self.review_calls.append(messages)
+        if self.review_reply is not None:
+            return self.review_reply(messages)
+        return '{"excerpt": 0}'
 
     def health(self):
         return {"reachable": True, "model_installed": True}

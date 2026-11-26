@@ -11,6 +11,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable
 
@@ -29,6 +30,14 @@ def _retryable(exc: Exception) -> bool:
     if isinstance(exc, httpx.TransportError):
         return True
     return isinstance(exc, ServerError) and (exc.status >= 500 or exc.status == 429)
+
+
+def session_date_for(session_dir: Path) -> str:
+    """Recording day from the recorder's "YYYY-MM-DD_HH-MM-SS" folder name, else today."""
+    try:
+        return datetime.strptime(session_dir.name, "%Y-%m-%d_%H-%M-%S").date().isoformat()
+    except ValueError:
+        return date.today().isoformat()
 
 
 def read_state(session_dir: Path) -> dict:
@@ -78,7 +87,8 @@ class SessionUploader:
     def enqueue(self, session_dir: Path, tracks: list[Path], couples: bool) -> None:
         """Register a freshly recorded session and start processing it (non-blocking)."""
         write_state(session_dir, stage=PENDING, tracks=[t.with_suffix(".flac").name for t in tracks],
-                    wavs=[t.name for t in tracks], couples=couples, job_id=None, error=None)
+                    wavs=[t.name for t in tracks], couples=couples, job_id=None, error=None,
+                    session_date=session_date_for(session_dir))
         self.start(session_dir)
 
     def resume_all(self, sessions_dir: Path) -> list[Path]:
@@ -136,7 +146,8 @@ class SessionUploader:
                         wav_to_flac(session_dir / wav, flac)
                 self._cb.status(session_dir, "Uploading audio…")
                 job = self._with_retry(session_dir, "upload",
-                                       lambda: api.submit_job(tracks, state.get("couples", False)))
+                                       lambda: api.submit_job(tracks, state.get("couples", False),
+                                                              state.get("session_date")))
                 state = write_state(session_dir, stage=SUBMITTED, job_id=job["job_id"])
 
             if state.get("stage") != SUBMITTED:
@@ -168,7 +179,8 @@ class SessionUploader:
         notes_path.write_text(result.get("notes") or "", encoding="utf-8")
         (session_dir / "transcript.txt").write_text(result.get("transcript", ""), encoding="utf-8")
         (session_dir / "result.json").write_text(
-            json.dumps({k: result.get(k) for k in ("job_id", "turns", "speaker_identification", "models")}, indent=2),
+            json.dumps({k: result.get(k) for k in ("job_id", "turns", "speaker_identification", "review", "models")},
+                       indent=2),
             encoding="utf-8",
         )
         if not self._keep_audio:
@@ -184,4 +196,5 @@ _STAGE_TEXT = {
     "transcribing": "Transcribing on server…",
     "identifying_speakers": "Identifying speakers…",
     "writing_notes": "Writing notes…",
+    "reviewing_notes": "Checking notes against the transcript…",
 }

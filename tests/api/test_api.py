@@ -37,16 +37,16 @@ def _enroll(c, wav, auth=AUTH_A, voice=THERAPIST_HZ, name="Dr. T", replace=None)
         return c.post("/v1/profile/enroll", headers=auth, files={"audio": ("e.wav", fh)}, data=data)
 
 
-def _submit(c, paths, auth=AUTH_A, couples=False):
+def _submit(c, paths, auth=AUTH_A, couples=False, expect=202, **form):
     handles = [p.open("rb") for p in paths]
     try:
         r = c.post("/v1/jobs", headers=auth, files=[("audio", (p.name, h)) for p, h in zip(paths, handles)],
-                   data={"couples": str(couples).lower()})
+                   data={"couples": str(couples).lower(), **form})
     finally:
         for h in handles:
             h.close()
-    assert r.status_code == 202, r.text
-    return r.json()["job_id"]
+    assert r.status_code == expect, r.text
+    return r.json()["job_id"] if expect == 202 else r.json()
 
 
 def _wait(c, job_id, auth=AUTH_A, timeout=20):
@@ -141,7 +141,8 @@ def test_jobs_use_profile_automatically(client, wav):
         assert ident["profile"]["display_name"] == "Dr. T"
         assert _labels_for(res, "hz250") <= {"enrolled", "unknown"} and "enrolled" in _labels_for(res, "hz250")
         assert _labels_for(res, "hz650") <= {"other", "unknown"} and "other" in _labels_for(res, "hz650")
-        assert res["notes"] == "NOTES for Dr. T"
+        assert res["notes"].startswith("NOTES for Dr. T")
+        assert res["review"]["evidence_check"] == "done"
 
 
 def test_llm_input_is_speaker_labeled(client, wav):
@@ -348,3 +349,12 @@ def test_transcribe_test_endpoint(client, wav):
         res = client.post("/v1/transcribe-test", headers=AUTH_A, files={"audio": ("m.wav", fh)}).json()
     assert res["notes"] is None
     assert {t["speaker"]["label"] for t in res["turns"]} == {"Dr. T"}
+
+
+def test_session_date_is_validated_and_kept(client, wav):
+    bad = _submit(client, [wav("s.wav", conversation(SESSION))], expect=422, session_date="26/11/2026")
+    assert bad["detail"]["error"] == "bad_session_date"
+    job = _submit(client, [wav("s.wav", conversation(SESSION))], session_date="2026-11-20")
+    assert client.get(f"/v1/jobs/{job}", headers=AUTH_A).json()["session_date"] == "2026-11-20"
+    res = _wait(client, job)
+    assert res["review"]["unannotated_notes"].startswith("NOTES for")

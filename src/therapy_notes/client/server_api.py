@@ -74,13 +74,14 @@ class ServerAPI:
 
     # ── Jobs ──────────────────────────────────────────────────────────────────
 
-    def submit_job(self, tracks: list[Path], couples: bool) -> dict:
+    def submit_job(self, tracks: list[Path], couples: bool, session_date: str | None = None) -> dict:
         handles = [p.open("rb") for p in tracks]
         try:
             resp = self._client.post(
                 "/v1/jobs",
                 files=[("audio", (p.name, h)) for p, h in zip(tracks, handles)],
-                data={"couples": str(couples).lower()},
+                data={"couples": str(couples).lower(),
+                      **({"session_date": session_date} if session_date else {})},
             )
         finally:
             for h in handles:

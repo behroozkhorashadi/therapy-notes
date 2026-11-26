@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -257,6 +258,16 @@ class TherapyNotesApp(QWidget):
 
         layout = QVBoxLayout(dialog)
 
+        flags = len(set(re.findall(r"⚠\[(\d+)\]", notes)))
+        if flags:
+            banner = QLabel(
+                f"⚠ {flags} statement{'s' if flags != 1 else ''} flagged: the transcript may not support "
+                "them. See REVIEW FLAGS at the end; check, edit or remove each before signing."
+            )
+            banner.setWordWrap(True)
+            banner.setStyleSheet("background: #fff3cd; color: #664d03; padding: 8px; border-radius: 4px;")
+            layout.addWidget(banner)
+
         text = QTextEdit()
         text.setPlainText(notes)
         text.setFont(QFont("Helvetica", 13))
@@ -265,7 +276,7 @@ class TherapyNotesApp(QWidget):
         buttons = QHBoxLayout()
 
         copy_btn = QPushButton("Copy to Clipboard")
-        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(notes))
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(text.toPlainText()))  # includes her edits
         buttons.addWidget(copy_btn)
 
         folder_btn = QPushButton("Open Session Folder")

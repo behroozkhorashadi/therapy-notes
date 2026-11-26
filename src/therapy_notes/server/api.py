@@ -6,6 +6,7 @@ import logging
 import shutil
 import tempfile
 from contextlib import asynccontextmanager
+from datetime import date
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -176,12 +177,18 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
     def create_job(
         audio: list[UploadFile] = File(..., description="1–4 time-aligned tracks of the same session"),
         couples: bool = Form(False),
+        session_date: str | None = Form(None, description="YYYY-MM-DD the session was recorded"),
         user_id: str = Depends(current_user),
     ):
         if not 1 <= len(audio) <= MAX_TRACKS:
             raise _err(422, "bad_tracks", f"Send between 1 and {MAX_TRACKS} audio files")
+        if session_date is not None:
+            try:
+                session_date = date.fromisoformat(session_date).isoformat()
+            except ValueError:
+                raise _err(422, "bad_session_date", "session_date must be YYYY-MM-DD") from None
         names = [_safe_name(i, f.filename) for i, f in enumerate(audio)]
-        job = jobs.create(user_id, couples, names)
+        job = jobs.create(user_id, couples, names, session_date)
         try:
             for f, name in zip(audio, names):
                 _save_upload(f, jobs.job_dir(job.id) / name, max_bytes)

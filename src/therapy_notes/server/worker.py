@@ -4,12 +4,17 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 
 from .jobs import JobStore
 from .pipeline import Services, process_audio
 
 log = logging.getLogger(__name__)
 
+
+def _local_date(iso_utc: str) -> str:
+    """Upload day on the server's clock, for clients that don't send a session date."""
+    return datetime.fromisoformat(iso_utc).astimezone().date().isoformat()
 
 class Worker:
     def __init__(self, services: Services, jobs: JobStore) -> None:
@@ -44,6 +49,7 @@ class Worker:
                 user_id=job.user_id,
                 track_paths=[job_dir / name for name in job.tracks],
                 couples=job.couples,
+                session_date=job.session_date or _local_date(job.created_at),
                 on_stage=lambda s: self._jobs.set_stage(job.id, s),
             )
             self._jobs.finish(job.id, result)

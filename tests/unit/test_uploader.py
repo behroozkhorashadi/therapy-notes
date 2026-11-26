@@ -15,6 +15,7 @@ from therapy_notes.client.uploader import (
     Callbacks,
     SessionUploader,
     read_state,
+    session_date_for,
     write_state,
 )
 from therapy_notes.server.asr import _tokens_to_words
@@ -28,8 +29,10 @@ class FakeAPI:
         self.statuses = list(statuses)
         self.submitted = []
         self.deleted = []
+        self.session_dates = []
 
-    def submit_job(self, tracks, couples):
+    def submit_job(self, tracks, couples, session_date=None):
+        self.session_dates.append(session_date)
         if self.submit_error:
             raise self.submit_error
         if self.fail_submits:
@@ -89,6 +92,7 @@ def test_upload_retries_until_server_reachable(tmp_path):
     # Audio removed locally only after notes arrived; job removed from server.
     assert not list(d.glob("*.wav")) and not list(d.glob("*.flac"))
     assert api.deleted == ["job1"]
+    assert set(api.session_dates) == {"2026-11-25"}  # recording day, from the session folder name
 
 
 def test_permanent_error_keeps_audio(tmp_path):
@@ -148,3 +152,9 @@ def test_parakeet_punctuation_after_pause_keeps_word_timing():
 def test_parakeet_long_token_is_capped():
     (word,) = _tokens_to_words([SimpleNamespace(text=" um", start=1.0, end=7.0)], track=0)
     assert word.end == 1.6
+
+
+def test_session_date_falls_back_to_today(tmp_path):
+    import datetime
+    assert session_date_for(tmp_path / "2026-01-02_09-30-00") == "2026-01-02"
+    assert session_date_for(tmp_path / "my-session") == datetime.date.today().isoformat()

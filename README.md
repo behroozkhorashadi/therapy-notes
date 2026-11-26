@@ -37,7 +37,8 @@ Measured on a 55-minute two-track session (about 7,000 words):
 | Transcription (Whisper large-v3-turbo) | ~7.5 min | ASR model only; ~40% RAM free |
 | Speaker identification | ~50 s | ~1 GB |
 | Notes (llama3.1:8b, 24k context) | ~2.3 min | Ollama ~7.6 GB; free RAM fell to ~15% and swap grew ~2.5 GB |
-| **Total** | **~11 min** | |
+| Note review (rules + evidence check) | ~45 s | same model, already loaded |
+| **Total** | **~12 min** | |
 
 The ASR model is unloaded before the notes model loads, so they never share memory.
 
@@ -57,6 +58,51 @@ uv run python run.py
 
 The setup wizard walks through BlackHole, the server address and token, the
 one-time voice profile, and microphone and Zoom-audio tests.
+
+---
+
+## Note review (hallucination check)
+
+After the notes are written, a second pass marks statements the transcript
+does not support. Nothing is deleted or rewritten; each flagged statement gets
+a `⚠[n]` marker and a reason in a **REVIEW FLAGS** list at the end of the note.
+The client shows a banner with the number of flags.
+
+1. **Facts filled by code, not the model:** Duration (from the audio length)
+   and Date (the recording day the client sends). Text before the note's title
+   and after the signature line is removed.
+2. **Rule checks** (instant):
+   - Visual observations (appeared, fidgety, eye contact, dressed, tearful…)
+     unless the same thing was said aloud. The recording is audio only.
+   - Numbers (e.g. a mood rating) that nobody said.
+   - Filled-in suicidal/homicidal ideation or risk level when that risk was
+     never discussed. Self-harm and harm to others are checked separately.
+   - Header and footer fields (Client ID, Diagnosis, License #…) not stated in
+     the session.
+3. **Evidence check** (local LLM, ~20–50 s): for each remaining statement,
+   code finds the six most similar transcript passages and the model picks the
+   one that supports it, saying whether it supports all or only part of the
+   statement. The model only points at real transcript text, so it can't
+   invent evidence. Statements with no support are flagged "No supporting
+   passage"; partial support is flagged with the nearest passage's time. A
+   risk statement without full support gets a stronger "RISK STATEMENT NOT
+   SUPPORTED" flag.
+
+The prompt also tells the model not to describe appearance, to leave mood
+unrated unless a number is said, and to write "Not assessed this session" for
+risk that wasn't discussed instead of ticking "Denied".
+
+`result.json` on the client holds the details under `review`: every flag with
+its rule, and for supported statements the passage, speaker and time that
+supports them (`unannotated_notes` is the note without markers).
+
+Limits: the evidence check uses word overlap to find passages, so a statement
+worded very differently from the conversation can be flagged even if it is
+fair. An 8B model can still accept a passage that is only loosely related.
+The check reduces review work; it does not replace reading the note.
+
+Settings: `REVIEW_NOTES=false` turns the whole pass off;
+`REVIEW_EVIDENCE_CHECK=false` keeps only the rule checks.
 
 ---
 
@@ -314,5 +360,5 @@ separately. It also prints score percentiles for setting the thresholds.
 - **Whisper hallucination:** Whisper sometimes produces a word ("Thank you.")
   on silent audio. With no voice evidence, such words are labeled Unknown.
 - **Notes model:** `llama3.1:8b` can still invent details, for example a mood
-  rating that was never stated. Review every note. A stronger local model
-  usually helps.
+  rating that was never stated. The note review (above) flags most of these,
+  but review every note. A stronger local model usually helps.

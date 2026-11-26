@@ -3,7 +3,7 @@ COUPLES THERAPY SESSION NOTE
 Client IDs  : ___________ & ___________
 Date        : ___________
 Session #   : ___________
-Duration    : 50 minutes
+Duration    : ___________
 Modality    : Telehealth (Video)
 Diagnosis   : ___________
 

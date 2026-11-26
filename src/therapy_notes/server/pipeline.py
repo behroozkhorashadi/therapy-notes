@@ -16,6 +16,7 @@ from ..common.audio import SAMPLE_RATE, load_audio
 from .asr import ASR
 from .config import ServerConfig
 from .notes import NoteGenerator
+from .review import TurnText, fill_known_fields, review_note
 from .speakers.align import attribute_words, build_turns, render_transcript
 from .speakers.identify import (
     ID_INCOMPATIBLE,
@@ -90,6 +91,7 @@ def process_audio(
     track_paths: list[Path],
     couples: bool,
     generate_notes: bool = True,
+    session_date: str | None = None,
     on_stage: Callable[[str], None] = lambda s: None,
 ) -> dict:
     cfg = services.config
@@ -120,15 +122,29 @@ def process_audio(
     turns = build_turns(words, keys)
     transcript = render_transcript(turns, enrolled_name)
 
-    notes = None
+    notes = review = None
     if generate_notes:
         on_stage("writing_notes")
-        notes = services.notes.generate(
+        raw = services.notes.generate(
             transcript, couples=couples, enrolled_name=enrolled_name, id_status=labeling.status
         )
+        template = services.notes.template_text(couples)
+        duration_s = max((len(a) for a in tracks), default=0) / SAMPLE_RATE
+        notes = fill_known_fields(raw, template, duration_s=duration_s, session_date=session_date)
+        if cfg.review_notes:
+            on_stage("reviewing_notes")
+            rv = review_note(
+                notes, template, enrolled_name=enrolled_name, session_date=session_date,
+                turns=[TurnText(t.start, t.key.label(enrolled_name), t.text) for t in turns],
+                model=services.notes if cfg.review_evidence_check else None,
+                log_error=lambda kind: log.warning("note review evidence check failed: %s", kind),
+            )
+            notes, review = rv.annotated(), rv.to_json()
+            review["unannotated_notes"] = rv.note
 
     return {
         "notes": notes,
+        "review": review,
         "transcript": transcript,
         "turns": [
             {

@@ -110,6 +110,10 @@ class ServerConfig:
     template_file: Path = field(default_factory=lambda: Path(_s("TEMPLATE_FILE", str(_REPO_ROOT / "templates/notes_template.txt"))))
     couples_template_file: Path = field(default_factory=lambda: Path(_s("COUPLES_TEMPLATE_FILE", str(_REPO_ROOT / "templates/notes_template_couples.txt"))))
 
+    # Second pass that flags note statements the transcript can't support.
+    review_notes: bool = field(default_factory=lambda: _b("REVIEW_NOTES", True))
+    review_evidence_check: bool = field(default_factory=lambda: _b("REVIEW_EVIDENCE_CHECK", True))
+
     # ── Retention ────────────────────────────────────────────────────────────
     keep_job_audio: bool = field(default_factory=lambda: _b("KEEP_JOB_AUDIO"))
     result_retention_days: int = field(default_factory=lambda: _i("RESULT_RETENTION_DAYS", 14))
