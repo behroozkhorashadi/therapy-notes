@@ -15,7 +15,7 @@
  │  • record 2 tracks (mic +    │ ──────────────▶ │  • POST /jobs  → saves audio, queues  │
  │    Zoom loopback)            │  HTTPS + token  │  • single worker thread:              │
  │  • encode FLAC               │                 │     1. ASR (load → run → unload)      │
- │  • upload queue w/ retry     │ ◀────────────── │     2. LLM via Ollama (num_ctx ≥16k)  │
+ │  • upload queue w/ retry     │ ◀────────────── │     2. LLM via Ollama (num_ctx 24k)   │
  │  • poll status, show notes   │  status/result  │  • job store: SQLite + files on disk  │
  │  • delete audio after ack    │                 │  • deletes audio after notes are done │
  └──────────────────────────────┘                 └──────────────────────────────────────┘

@@ -104,7 +104,7 @@ class ServerConfig:
     # ── LLM (Ollama, local only) ─────────────────────────────────────────────
     ollama_base_url: str = field(default_factory=lambda: _s("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
     ollama_model: str = field(default_factory=lambda: _s("OLLAMA_MODEL", "llama3.1:8b"))
-    ollama_num_ctx: int = field(default_factory=lambda: _i("OLLAMA_NUM_CTX", 16384))
+    ollama_num_ctx: int = field(default_factory=lambda: _i("OLLAMA_NUM_CTX", 24576))
     ollama_max_output_tokens: int = field(default_factory=lambda: _i("OLLAMA_MAX_OUTPUT_TOKENS", 2048))
     ollama_timeout_s: float = field(default_factory=lambda: _f("OLLAMA_TIMEOUT_S", 900.0))
     template_file: Path = field(default_factory=lambda: Path(_s("TEMPLATE_FILE", str(_REPO_ROOT / "templates/notes_template.txt"))))
@@ -127,7 +127,7 @@ class ServerConfig:
         if self.asr_backend not in ("whisper", "parakeet"):
             errors.append(f"ASR_BACKEND must be 'whisper' or 'parakeet', got {self.asr_backend!r}")
         if self.ollama_num_ctx < 4096:
-            errors.append("OLLAMA_NUM_CTX must be at least 4096 (a 55-minute session needs ~16k)")
+            errors.append("OLLAMA_NUM_CTX must be at least 4096 (a 55-minute session needs ~17k with the note)")
         for p in (self.template_file, self.couples_template_file):
             if not p.exists():
                 errors.append(f"Template not found: {p}")

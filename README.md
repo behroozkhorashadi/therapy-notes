@@ -28,6 +28,26 @@ After `--download-models`, the server runs with `HF_HUB_OFFLINE=1` and makes
 no outbound requests. Keep the machine awake (`sudo pmset -c sleep 0`) and keep
 FileVault on: `server_data/` holds voice profiles and transcripts.
 
+### Session length, timing and memory (M4, 16 GB)
+
+Measured on a 55-minute two-track session (about 7,000 words):
+
+| Stage | Time | Memory |
+|---|---|---|
+| Transcription (Whisper large-v3-turbo) | ~7.5 min | ASR model only; ~40% RAM free |
+| Speaker identification | ~50 s | ~1 GB |
+| Notes (llama3.1:8b, 24k context) | ~2.3 min | Ollama ~7.6 GB; free RAM fell to ~15% and swap grew ~2.5 GB |
+| **Total** | **~11 min** | |
+
+The ASR model is unloaded before the notes model loads, so they never share memory.
+
+`OLLAMA_NUM_CTX` defaults to 24576. A 55-minute transcript is about 14.5k
+prompt tokens plus 2k for the note, which does not fit in 16k. 24k covers
+sessions up to roughly 75 minutes. A transcript that doesn't fit fails with a
+clear error instead of being cut short; the client keeps the audio. A larger
+context or a larger model needs more memory than 16 GB comfortably has: close
+other apps on the server or test peak memory first.
+
 ## Client setup (therapist's machine)
 
 ```bash
