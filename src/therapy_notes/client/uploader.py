@@ -26,10 +26,15 @@ STATE_FILE = "state.json"
 PENDING, SUBMITTED, DONE, FAILED = "pending_upload", "submitted", "done", "failed"
 
 
+# Transient conditions only. 501/505 etc. mean "this server can't do that" —
+# e.g. some other program bound to the port — and retrying would loop forever.
+_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
 def _retryable(exc: Exception) -> bool:
     if isinstance(exc, httpx.TransportError):
         return True
-    return isinstance(exc, ServerError) and (exc.status >= 500 or exc.status == 429)
+    return isinstance(exc, ServerError) and exc.status in _RETRYABLE_STATUS
 
 
 def session_date_for(session_dir: Path) -> str:
@@ -171,7 +176,12 @@ class SessionUploader:
                 log.warning("could not delete job %s on server", job_id)
             self._cb.done(session_dir, result.get("notes") or "", notes_path)
         except Exception as exc:  # noqa: BLE001
-            write_state(session_dir, stage=FAILED, error=str(exc))
+            if isinstance(exc, ServerError) and exc.error == "not_notes_server":
+                # Misconfigured server, not a bad session: stop now, but keep the
+                # stage so the next app launch retries once the server is fixed.
+                write_state(session_dir, error=str(exc))
+            else:
+                write_state(session_dir, stage=FAILED, error=str(exc))
             self._cb.error(session_dir, str(exc))
 
     def _save_result(self, session_dir: Path, result: dict) -> Path:

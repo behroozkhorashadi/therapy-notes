@@ -19,8 +19,11 @@ def _raise_for(resp: httpx.Response) -> None:
         return
     try:
         detail = resp.json().get("detail", {})
-    except ValueError:
-        detail = {}
+    except ValueError:  # not our API (e.g. a different program is on this port)
+        raise ServerError(resp.status_code, "not_notes_server",
+                          f"Server at {resp.request.url.host}:{resp.request.url.port} answered "
+                          f"HTTP {resp.status_code} with a non-API response — check SERVER_URL "
+                          f"and that the notes server is running there") from None
     if isinstance(detail, dict):
         raise ServerError(resp.status_code, detail.get("error", "http_error"),
                           detail.get("message", resp.text[:200]), detail)

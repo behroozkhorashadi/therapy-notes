@@ -158,3 +158,30 @@ def test_session_date_falls_back_to_today(tmp_path):
     import datetime
     assert session_date_for(tmp_path / "2026-01-02_09-30-00") == "2026-01-02"
     assert session_date_for(tmp_path / "my-session") == datetime.date.today().isoformat()
+
+
+def test_wrong_server_on_port_fails_instead_of_looping(tmp_path):
+    """A non-notes server (e.g. `python -m http.server`) answers POST with 501; don't retry forever."""
+    d, wavs = _session(tmp_path)
+    api, events = FakeAPI(submit_error=ServerError(501, "not_notes_server", "wrong server")), []
+    up = _uploader(api, events)
+    for w in wavs:
+        w.with_suffix(".flac").write_bytes(b"")
+    write_state(d, stage=PENDING, tracks=["audio_therapist.flac"], wavs=[w.name for w in wavs], couples=False)
+    up.process(d, api)
+    assert read_state(d)["stage"] == PENDING  # retried on next launch, once the server is fixed
+    assert events[-1] == ("error", "wrong server")
+    assert len(api.session_dates) == 1  # one attempt, no retry loop
+    assert not any("retrying" in e[1] for e in events if e[0] == "status")
+
+
+def test_non_json_error_response_is_explained():
+    import pytest
+    from therapy_notes.client.server_api import _raise_for
+
+    req = httpx.Request("POST", "http://devbox:8765/v1/jobs")
+    resp = httpx.Response(501, text="<html>Unsupported method</html>", request=req)
+    with pytest.raises(ServerError) as ei:
+        _raise_for(resp)
+    assert ei.value.status == 501 and ei.value.error == "not_notes_server"
+    assert "devbox:8765" in str(ei.value)
