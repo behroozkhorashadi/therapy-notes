@@ -142,14 +142,23 @@ class TherapyNotesApp(QWidget):
         self._couples_cb.setStyleSheet("color: gray; font-size: 11px;")
         layout.addWidget(self._couples_cb, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        self._setup_btn = QPushButton("Setup & Test")
-        self._setup_btn.setStyleSheet(
+        link_style = (
             "QPushButton { color: gray; background: transparent; "
             "border: none; font-size: 11px; }"
             "QPushButton:hover { color: white; }"
         )
+        self._setup_btn = QPushButton("Setup & Test")
+        self._setup_btn.setStyleSheet(link_style)
         self._setup_btn.clicked.connect(self._open_setup)
-        layout.addWidget(self._setup_btn)
+        self._past_btn = QPushButton("Past Sessions")
+        self._past_btn.setStyleSheet(link_style)
+        self._past_btn.clicked.connect(self._open_sessions_folder)
+        bottom = QHBoxLayout()
+        bottom.addStretch()
+        bottom.addWidget(self._setup_btn)
+        bottom.addWidget(self._past_btn)
+        bottom.addStretch()
+        layout.addLayout(bottom)
 
     # ── Config check ──────────────────────────────────────────────────────────
 
@@ -167,6 +176,10 @@ class TherapyNotesApp(QWidget):
     def _open_setup(self) -> None:
         win = SetupWindow(self)
         win.exec()
+
+    def _open_sessions_folder(self) -> None:
+        config.sessions_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["open", str(config.sessions_dir)], check=False)
 
     # ── Button ────────────────────────────────────────────────────────────────
 

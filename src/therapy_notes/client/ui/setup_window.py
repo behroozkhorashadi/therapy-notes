@@ -306,7 +306,7 @@ class SetupWindow(QDialog):
 
     class _Step:
         """Thin handle returned by _step() for each wizard row."""
-        __slots__ = ("status", "btn", "result", "col")
+        __slots__ = ("status", "btn", "result", "col", "__weakref__")
 
         def __init__(
             self,
