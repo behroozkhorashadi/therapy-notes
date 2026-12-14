@@ -31,7 +31,7 @@ class FakeAPI:
         self.deleted = []
         self.session_dates = []
 
-    def submit_job(self, tracks, couples, session_date=None):
+    def submit_job(self, tracks, couples, session_date=None, on_progress=None):
         self.session_dates.append(session_date)
         if self.submit_error:
             raise self.submit_error
@@ -203,11 +203,11 @@ def test_describe_job_shows_track_percent_and_elapsed():
     started = (datetime.now(timezone.utc) - timedelta(minutes=12, seconds=5)).isoformat()
     assert describe_job({"stage": "transcribing", "detail": "track 1 of 2", "progress": 0.437,
                          "stage_started_at": started}) == \
-        "Transcribing on server… (track 1 of 2, 43%, 12 min)"
+        "Transcribing · track 1 of 2 · 43% · 12 min"
     assert describe_job({"stage": "queued", "detail": None, "progress": None,
-                         "stage_started_at": datetime.now(timezone.utc).isoformat()}) == "Waiting in server queue…"
+                         "stage_started_at": datetime.now(timezone.utc).isoformat()}) == "Waiting in server queue"
     # Older servers: no progress fields; updated_at marks the stage start.
-    assert describe_job({"stage": "transcribing", "updated_at": started}) == "Transcribing on server… (12 min)"
+    assert describe_job({"stage": "transcribing", "updated_at": started}) == "Transcribing · 12 min"
 
 
 def test_status_and_duration_recorded_for_sessions_window(tmp_path):
@@ -220,7 +220,7 @@ def test_status_and_duration_recorded_for_sessions_window(tmp_path):
     _wait_stage(d, DONE)
     state = read_state(d)
     assert round(state["duration_s"]) == 2
-    assert "Transcribing on server…" in seen_status  # visible in state.json while running
+    assert "Transcribing" in seen_status  # visible in state.json while running
     assert state["status_text"] is None and state["error"] is None
 
 
@@ -267,3 +267,25 @@ def test_retry_legacy_session_without_state(tmp_path):
     (legacy_done / "notes.txt").write_text("old notes")
     (legacy_done / "audio_therapist.wav").write_bytes(b"")
     assert not up.can_retry(legacy_done)  # already has notes
+
+
+def test_upload_reports_byte_progress_through_httpx(tmp_path):
+    from therapy_notes.client.server_api import ServerAPI
+
+    a, b = tmp_path / "a.flac", tmp_path / "b.flac"
+    a.write_bytes(b"x" * 300_000)
+    b.write_bytes(b"y" * 100_000)
+    seen_headers = {}
+
+    def handler(request):
+        seen_headers.update(request.headers)
+        body = request.read()  # drives the multipart encoder, like sending would
+        assert body.count(b"x") >= 300_000 and body.count(b"y") >= 100_000
+        return httpx.Response(202, json={"job_id": "j"})
+
+    api = ServerAPI("http://server", "tok")
+    api._client = httpx.Client(base_url="http://server", transport=httpx.MockTransport(handler))
+    seen = []
+    assert api.submit_job([a, b], couples=False, on_progress=seen.append) == {"job_id": "j"}
+    assert seen == sorted(seen) and seen[-1] == 1.0 and len(seen) > 4
+    assert "content-length" in seen_headers  # sized upload, not chunked

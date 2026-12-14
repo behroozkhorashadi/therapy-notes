@@ -88,8 +88,8 @@ def _minutes_since(iso: str | None) -> int | None:
 
 
 def describe_job(status: dict) -> str:
-    """Human status line for a server job, e.g. "Transcribing on server… (track 1 of 2, 43%, 12 min)"."""
-    text = _STAGE_TEXT.get(status.get("stage", ""), "Processing on server…")
+    """Short status for a server job, e.g. "Transcribing · track 1 of 2 · 43% · 12 min"."""
+    text = _STAGE_TEXT.get(status.get("stage", ""), "Processing on server")
     extras = []
     if status.get("detail"):
         extras.append(status["detail"])
@@ -100,7 +100,7 @@ def describe_job(status: dict) -> str:
     mins = _minutes_since(since)
     if mins:
         extras.append(f"{mins} min")
-    return f"{text} ({', '.join(extras)})" if extras else text
+    return " · ".join([text, *extras])
 
 
 @dataclass
@@ -218,7 +218,7 @@ class SessionUploader:
             except Exception as exc:  # noqa: BLE001
                 if not _retryable(exc):
                     raise
-                self._status(session_dir, f"Server unreachable — retrying {what} in {int(delay)}s")
+                self._status(session_dir, f"Server unreachable · retrying {what} in {int(delay)}s")
                 log.warning("%s failed (%s); retrying in %.0fs", what, type(exc).__name__, delay)
                 self._sleep(delay)
                 delay = min(delay * 2, self._max_backoff)
@@ -230,12 +230,20 @@ class SessionUploader:
                 tracks = [session_dir / n for n in state["tracks"]]
                 for wav, flac in zip(state.get("wavs", []), tracks):
                     if not flac.exists():  # lossless, ~half the upload size
-                        self._status(session_dir, "Compressing audio…")
+                        self._status(session_dir, "Compressing audio")
                         wav_to_flac(session_dir / wav, flac)
-                self._status(session_dir, "Uploading audio…")
+                self._status(session_dir, "Uploading · 0%")
+                last_pct = [0]
+
+                def upload_progress(frac: float) -> None:
+                    pct = int(frac * 100)
+                    if pct != last_pct[0]:
+                        last_pct[0] = pct
+                        self._status(session_dir, f"Uploading · {pct}%")
+
                 job = self._with_retry(session_dir, "upload",
                                        lambda: api.submit_job(tracks, state.get("couples", False),
-                                                              state.get("session_date")))
+                                                              state.get("session_date"), upload_progress))
                 state = write_state(session_dir, stage=SUBMITTED, job_id=job["job_id"])
 
             if state.get("stage") != SUBMITTED:
@@ -284,10 +292,10 @@ class SessionUploader:
 
 
 _STAGE_TEXT = {
-    "queued": "Waiting in server queue…",
-    "starting": "Processing on server…",
-    "transcribing": "Transcribing on server…",
-    "identifying_speakers": "Identifying speakers…",
-    "writing_notes": "Writing notes…",
-    "reviewing_notes": "Checking notes against the transcript…",
+    "queued": "Waiting in server queue",
+    "starting": "Starting on server",
+    "transcribing": "Transcribing",
+    "identifying_speakers": "Identifying speakers",
+    "writing_notes": "Writing notes",
+    "reviewing_notes": "Checking notes against transcript",
 }

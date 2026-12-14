@@ -12,10 +12,11 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -28,14 +29,17 @@ from ..uploader import Callbacks, SessionUploader
 from .sessions_window import SessionsWindow
 from .setup_window import SetupWindow
 
+WIDTH = 420
+MAX_ACTIVITY_LINES = 2   # in-progress sessions shown before "+N more"
+
 _BTN_START = """
     QPushButton {
         background-color: #1a73e8;
         color: white;
-        border-radius: 6px;
-        font-size: 14px;
+        border-radius: 8px;
+        font-size: 16px;
         font-weight: bold;
-        padding: 6px 0;
+        padding: 10px 0;
     }
     QPushButton:hover { background-color: #1557b0; }
     QPushButton:disabled { background-color: #888; color: #ccc; }
@@ -44,20 +48,27 @@ _BTN_STOP = """
     QPushButton {
         background-color: #c0392b;
         color: white;
-        border-radius: 6px;
-        font-size: 14px;
+        border-radius: 8px;
+        font-size: 16px;
         font-weight: bold;
-        padding: 6px 0;
+        padding: 10px 0;
     }
     QPushButton:hover { background-color: #922b21; }
 """
+_LINK = (
+    "QPushButton { color: gray; background: transparent; border: none; font-size: 11px; padding: 0 2px; }"
+    "QPushButton:hover { color: palette(text); }"
+)
+_STATE_READY = "color: gray; font-size: 13px;"
+_STATE_RECORDING = "color: #e74c3c; font-size: 13px; font-weight: bold;"
+_STATE_SETUP = "color: orange; font-size: 13px;"
 
 
 class _Signals(QObject):
     """Carries cross-thread signals from upload threads back to the UI."""
     status = pyqtSignal(str, str)     # session dir, status text
     finished = pyqtSignal(str, str)   # notes text, notes file path
-    error = pyqtSignal(str)
+    error = pyqtSignal(str, str)      # session dir, message
 
 
 class TherapyNotesApp(QWidget):
@@ -72,8 +83,9 @@ class TherapyNotesApp(QWidget):
         self._total_seconds = config.session_duration_minutes * 60
         self._elapsed = 0
         self._running = False
-        self._last_session: str | None = None   # session whose status the main window shows
-        self._last_status: dict[str, str] = {}
+        # Background processing, shown small under the recording controls.
+        self._activity: dict[str, str] = {}             # session dir -> latest status (in progress)
+        self._last_result: tuple[str, str] | None = None  # ("done"|"failed", text)
         self._sessions_win: SessionsWindow | None = None
 
         self._signals = _Signals()
@@ -85,7 +97,7 @@ class TherapyNotesApp(QWidget):
             Callbacks(
                 status=lambda d, text: self._signals.status.emit(str(d), text),
                 done=lambda d, notes, path: self._signals.finished.emit(notes, str(path)),
-                error=lambda d, msg: self._signals.error.emit(msg),
+                error=lambda d, msg: self._signals.error.emit(str(d), msg),
             ),
             keep_local_audio=config.keep_local_audio,
         )
@@ -94,19 +106,18 @@ class TherapyNotesApp(QWidget):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._tick)
 
-        # Background sessions finish on their own threads; keep the summary in step.
-        self._summary_timer = QTimer()
-        self._summary_timer.setInterval(1000)
-        self._summary_timer.timeout.connect(self._refresh_summary)
-        self._summary_timer.start()
+        # Upload threads finish on their own; keep the activity lines in step.
+        self._activity_timer = QTimer()
+        self._activity_timer.setInterval(1000)
+        self._activity_timer.timeout.connect(self._render_activity)
+        self._activity_timer.start()
 
         self._build_ui()
         self._check_config()
         # Finish any uploads interrupted by a network outage or app restart.
-        resumed = self._uploader.resume_all(config.sessions_dir)
-        if resumed:
-            self._status_lbl.setText(f"Resuming {len(resumed)} unfinished session(s)...")
-        self._refresh_summary()
+        for d in self._uploader.resume_all(config.sessions_dir):
+            self._activity[str(d)] = "Resuming"
+        self._render_activity()
 
     # ── UI construction ───────────────────────────────────────────────────────
 
@@ -116,66 +127,78 @@ class TherapyNotesApp(QWidget):
             Qt.WindowType.WindowStaysOnTopHint |
             Qt.WindowType.Window
         )
-        self.setFixedSize(420, 195)
+        self.setFixedWidth(WIDTH)
 
         # Top-center of primary screen
         screen = QApplication.primaryScreen().geometry()
-        self.move((screen.width() - 420) // 2, 12)
+        self.move((screen.width() - WIDTH) // 2, 12)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 10, 16, 12)
-        layout.setSpacing(4)
+        layout.setContentsMargins(20, 12, 20, 10)
+        layout.setSpacing(6)
 
-        self._status_lbl = QLabel("Ready")
-        self._status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
-        layout.addWidget(self._status_lbl)
+        # ── Primary: recording ──
+        self._state_lbl = QLabel("Ready to record")
+        self._state_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._state_lbl.setStyleSheet(_STATE_READY)
+        layout.addWidget(self._state_lbl)
 
         self._timer_lbl = QLabel(self._fmt(0))
         self._timer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._timer_lbl.setFont(QFont("Courier New", 20, QFont.Weight.Bold))
+        self._timer_lbl.setFont(QFont("Courier New", 22, QFont.Weight.Bold))
         layout.addWidget(self._timer_lbl)
 
-        self._progress = QProgressBar()
-        self._progress.setRange(0, 0)   # indeterminate spinner
-        self._progress.setFixedHeight(5)
-        self._progress.setVisible(False)
-        layout.addWidget(self._progress)
-
-        self._btn = QPushButton("Start Meeting")
+        self._btn = QPushButton("●  Start New Session")
         self._btn.setStyleSheet(_BTN_START)
         self._btn.clicked.connect(self._on_button)
         layout.addWidget(self._btn)
 
         self._couples_cb = QCheckBox("Couples session")
         self._couples_cb.setStyleSheet("color: gray; font-size: 11px;")
+        keep_space = self._couples_cb.sizePolicy()
+        keep_space.setRetainSizeWhenHidden(True)  # hiding it mid-session mustn't move the layout
+        self._couples_cb.setSizePolicy(keep_space)
         layout.addWidget(self._couples_cb, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        link_style = (
-            "QPushButton { color: gray; background: transparent; "
-            "border: none; font-size: 11px; }"
-            "QPushButton:hover { color: white; }"
-        )
-        self._setup_btn = QPushButton("Setup & Test")
-        self._setup_btn.setStyleSheet(link_style)
+        # ── Secondary: background processing ──
+        self._divider = QFrame()
+        self._divider.setFrameShape(QFrame.Shape.HLine)
+        self._divider.setStyleSheet("color: rgba(128, 128, 128, 0.35);")
+        layout.addWidget(self._divider)
+
+        self._activity_lbl = QLabel()
+        self._activity_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._activity_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._activity_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self._activity_lbl)
+
+        # ── Footer links ──
+        self._sessions_btn = QPushButton("Sessions")
+        self._sessions_btn.setStyleSheet(_LINK)
+        self._sessions_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sessions_btn.clicked.connect(self._open_sessions_window)
+        self._setup_btn = QPushButton("Setup")
+        self._setup_btn.setStyleSheet(_LINK)
+        self._setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._setup_btn.clicked.connect(self._open_setup)
-        self._past_btn = QPushButton("Sessions")
-        self._past_btn.setStyleSheet(link_style)
-        self._past_btn.clicked.connect(self._open_sessions_window)
-        bottom = QHBoxLayout()
-        bottom.addStretch()
-        bottom.addWidget(self._setup_btn)
-        bottom.addWidget(self._past_btn)
-        bottom.addStretch()
-        layout.addLayout(bottom)
+        dot = QLabel("·")
+        dot.setStyleSheet("color: gray; font-size: 11px;")
+        footer = QHBoxLayout()
+        footer.setSpacing(4)
+        footer.addStretch()
+        footer.addWidget(self._sessions_btn)
+        footer.addWidget(dot)
+        footer.addWidget(self._setup_btn)
+        footer.addStretch()
+        layout.addLayout(footer)
 
     # ── Config check ──────────────────────────────────────────────────────────
 
     def _check_config(self) -> None:
         errors = config.validate()
         if errors:
-            self._status_lbl.setText("Setup required — click Setup & Test")
-            self._status_lbl.setStyleSheet("color: orange; font-size: 12px;")
+            self._state_lbl.setText("Setup required — click Setup below")
+            self._state_lbl.setStyleSheet(_STATE_SETUP)
             self._btn.setEnabled(False)
             for e in errors:
                 print(f"[config] {e}")
@@ -200,18 +223,16 @@ class TherapyNotesApp(QWidget):
     def _retry_session(self, session_dir: Path) -> bool:
         if not self._uploader.retry(session_dir):
             return False
-        self._last_session = str(session_dir)
-        if not self._running:
-            self._status_lbl.setText(f"Retrying {self._session_label(str(session_dir))}...")
-            self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
-        self._refresh_summary()
+        self._activity[str(session_dir)] = "Retrying"
+        self._render_activity()
         return True
 
     def _open_notes_file(self, notes_path: Path) -> None:
         try:
             notes = notes_path.read_text(encoding="utf-8")
         except OSError as exc:
-            self._status_lbl.setText(f"Could not open notes: {exc}")
+            self._last_result = ("failed", f"Could not open notes: {exc}")
+            self._render_activity()
             return
         self._open_notes_viewer(notes, notes_path)
 
@@ -229,35 +250,38 @@ class TherapyNotesApp(QWidget):
         self._running = True
         self._elapsed = 0
         self._recorder.start()
-        self._btn.setText("Stop Meeting")
+        self._last_result = None  # old "notes ready" news is stale once a new session starts
+        self._btn.setText("■  Stop Session")
         self._btn.setStyleSheet(_BTN_STOP)
-        self._couples_cb.setEnabled(False)
-        self._status_lbl.setText(self._recording_status())
-        self._status_lbl.setStyleSheet("color: white; font-size: 12px;")
+        self._couples_cb.setVisible(False)
+        self._state_lbl.setText("●  Recording")
+        self._state_lbl.setStyleSheet(_STATE_RECORDING)
+        self._timer_lbl.setText(self._fmt(0))
         self._tick_timer.start()
+        self._render_activity()
 
     def _stop_session(self) -> None:
         self._running = False
         self._tick_timer.stop()
         recording = self._recorder.stop()
 
-        # Reset UI immediately so the next session can start right away.
-        self._last_session = str(recording.session_dir)
-        self._btn.setText("Start Meeting")
+        # Reset immediately so the next session can start right away.
+        self._btn.setText("●  Start New Session")
         self._btn.setStyleSheet(_BTN_START)
-        self._couples_cb.setEnabled(True)
+        self._couples_cb.setVisible(True)
+        self._state_lbl.setText("Ready to record")
+        self._state_lbl.setStyleSheet(_STATE_READY)
         self._timer_lbl.setText(self._fmt(0))
-        self._status_lbl.setText("Uploading to notes server...")
-        self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
 
         tracks = [recording.therapist_path]
         if recording.client_path is not None:
             tracks.append(recording.client_path)
+        self._activity[str(recording.session_dir)] = "Preparing upload"
         try:
             self._uploader.enqueue(recording.session_dir, tracks, self._couples_cb.isChecked())
         except Exception as exc:  # noqa: BLE001 — audio stays on disk either way
-            self._on_error(f"Could not queue upload: {exc}")
-        self._refresh_summary()
+            self._on_error(str(recording.session_dir), f"Could not queue upload: {exc}")
+        self._render_activity()
 
     def _tick(self) -> None:
         self._elapsed += 1
@@ -265,45 +289,43 @@ class TherapyNotesApp(QWidget):
         if self._elapsed >= self._total_seconds:
             self._stop_session()
 
-    # ── Slot handlers (main thread) ───────────────────────────────────────────
+    # ── Background processing (main thread) ───────────────────────────────────
 
     def _on_status(self, session_dir: str, text: str) -> None:
-        self._last_status[session_dir] = text
-        self._last_session = session_dir
-        self._show_session_status()
-
-    def _show_session_status(self) -> None:
-        # Don't let background pipeline messages clobber the active recording state.
-        if self._running or self._last_session not in self._last_status:
-            return
-        text = self._last_status[self._last_session]
-        if self._uploader.active_count() > 1:
-            text = f"{self._session_label(self._last_session)}: {text}"
-        self._status_lbl.setText(text)
-        self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
-
-    def _refresh_summary(self) -> None:
-        n = self._uploader.active_count()
-        self._progress.setVisible(n > 0)
-        self._past_btn.setText(f"Sessions ({n} in progress)" if n else "Sessions")
-        if self._running:
-            self._status_lbl.setText(self._recording_status())
+        self._activity[session_dir] = text
+        self._render_activity()
 
     def _on_done(self, notes: str, notes_path_str: str) -> None:
         notes_path = Path(notes_path_str)
-        self._last_status.pop(str(notes_path.parent), None)
-        if not self._running:
-            self._status_lbl.setText(f"Done — {self._session_label(str(notes_path.parent))} notes ready")
-            self._status_lbl.setStyleSheet("color: gray; font-size: 12px;")
-        self._refresh_summary()
+        self._activity.pop(str(notes_path.parent), None)
+        self._last_result = ("done", f"✓  {self._session_label(str(notes_path.parent))} · notes ready")
+        self._render_activity()
         self._open_notes_viewer(notes, notes_path)
 
-    def _on_error(self, message: str) -> None:
-        if not self._running:
-            self._status_lbl.setText(f"Error: {message[:120]}")
-            self._status_lbl.setStyleSheet("color: #e74c3c; font-size: 12px;")
-        self._refresh_summary()
+    def _on_error(self, session_dir: str, message: str) -> None:
+        self._activity.pop(session_dir, None)
+        self._last_result = ("failed", f"⚠  {self._session_label(session_dir)} · failed — see Sessions")
+        self._render_activity()
         print(f"[error] {message}")
+
+    def _render_activity(self) -> None:
+        # Drop sessions whose worker has finished (done/error signals clear the rest).
+        self._activity = {d: t for d, t in self._activity.items() if self._uploader.is_active(Path(d))}
+        lines = []
+        active = sorted(self._activity.items())
+        for d, text in active[:MAX_ACTIVITY_LINES]:
+            lines.append(f"<span style='color:gray'>{_esc(self._session_label(d))} · {_esc(text)}</span>")
+        if len(active) > MAX_ACTIVITY_LINES:
+            lines.append(f"<span style='color:gray'>+{len(active) - MAX_ACTIVITY_LINES} more processing</span>")
+        if self._last_result:
+            kind, text = self._last_result
+            color = "gray" if kind == "done" else "#c0392b"
+            lines.append(f"<span style='color:{color}'>{_esc(text)}</span>")
+
+        self._activity_lbl.setText("<div style='font-size:11px; line-height:140%'>" + "<br>".join(lines) + "</div>")
+        self._activity_lbl.setVisible(bool(lines))
+        self._divider.setVisible(bool(lines))
+        self.setFixedHeight(self.sizeHint().height())
 
     # ── Notes viewer ──────────────────────────────────────────────────────────
 
@@ -348,16 +370,12 @@ class TherapyNotesApp(QWidget):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    def _recording_status(self) -> str:
-        n = self._uploader.active_count()
-        return f"Recording... ({n} processing)" if n else "Recording..."
-
     @staticmethod
     def _session_label(session_dir: str) -> str:
-        """"Dec 11 10:03" from a "2026-12-11_10-03-31" session folder."""
+        """"Dec 11, 10:03 AM" from a "2026-12-11_10-03-31" session folder."""
         name = Path(session_dir).name
         try:
-            return datetime.strptime(name, "%Y-%m-%d_%H-%M-%S").strftime("%b %-d %-I:%M %p")
+            return datetime.strptime(name, "%Y-%m-%d_%H-%M-%S").strftime("%b %-d, %-I:%M %p")
         except ValueError:
             return name
 
@@ -365,6 +383,10 @@ class TherapyNotesApp(QWidget):
         em, es = divmod(elapsed, 60)
         tm, ts = divmod(self._total_seconds, 60)
         return f"{em:02d}:{es:02d}  /  {tm:02d}:{ts:02d}"
+
+
+def _esc(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def run() -> None:
