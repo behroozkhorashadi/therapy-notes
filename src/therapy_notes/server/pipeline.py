@@ -93,6 +93,7 @@ def process_audio(
     generate_notes: bool = True,
     session_date: str | None = None,
     on_stage: Callable[[str], None] = lambda s: None,
+    on_progress: Callable[[str | None, float | None], None] = lambda detail, frac: None,
 ) -> dict:
     cfg = services.config
     profile, id_status, id_message = resolve_profile(services, user_id)
@@ -102,8 +103,14 @@ def process_audio(
 
     on_stage("transcribing")
     words = []
+    n = len(tracks)
     for i, audio in enumerate(tracks):
-        words += services.asr.transcribe(audio, track=i)
+        detail = f"track {i + 1} of {n}" if n > 1 else None
+        on_progress(detail, i / n)
+        words += services.asr.transcribe(
+            audio, track=i,
+            on_progress=lambda frac, i=i, detail=detail: on_progress(detail, (i + frac) / n),
+        )
     services.asr.unload()  # free memory before the LLM loads
 
     on_stage("identifying_speakers")

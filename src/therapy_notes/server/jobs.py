@@ -29,6 +29,9 @@ class Job:
     created_at: str
     updated_at: str
     session_date: str | None = None
+    detail: str | None = None             # e.g. "track 1 of 2"
+    progress: float | None = None         # 0–1 within the current stage, when known
+    stage_started_at: str | None = None
 
     def public(self) -> dict:
         return {
@@ -40,6 +43,9 @@ class Job:
             "session_date": self.session_date,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "detail": self.detail,
+            "progress": self.progress,
+            "stage_started_at": self.stage_started_at,
         }
 
 
@@ -58,8 +64,10 @@ class JobStore:
         )
         self._db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(jobs)")}
-        if "session_date" not in cols:  # added after the first release
-            self._db.execute("ALTER TABLE jobs ADD COLUMN session_date TEXT")
+        for col, typ in (("session_date", "TEXT"), ("detail", "TEXT"),  # added after the first release
+                         ("progress", "REAL"), ("stage_started_at", "TEXT")):
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
         self._db.commit()
         self._cv = threading.Condition(self._lock)
 
@@ -74,9 +82,9 @@ class JobStore:
         with self._cv:
             self._db.execute(
                 "INSERT INTO jobs (id,user_id,status,stage,error,couples,tracks,result,"
-                "created_at,updated_at,session_date) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "created_at,updated_at,session_date,stage_started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, user_id, "uploading", "uploading", None, int(couples),
-                 json.dumps(track_names), None, now, now, session_date),
+                 json.dumps(track_names), None, now, now, session_date, now),
             )
             self._db.commit()
         return self.get(job_id)  # type: ignore[return-value]
@@ -84,8 +92,8 @@ class JobStore:
     def enqueue(self, job_id: str) -> None:
         with self._cv:
             self._db.execute(
-                "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE id=?",
-                (QUEUED, QUEUED, _now(), job_id),
+                f"UPDATE jobs SET status=?, stage=?, {self._NEW_STAGE} WHERE id=?",
+                (QUEUED, QUEUED, *self._stamp(), job_id),
             )
             self._db.commit()
             self._cv.notify_all()
@@ -94,9 +102,17 @@ class JobStore:
         if row is None:
             return None
         return Job(row[0], row[1], row[2], row[3], row[4], bool(row[5]), json.loads(row[6]), row[8], row[9],
-                   row[10])
+                   row[10], row[11], row[12], row[13])
 
-    _COLS = "id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at,session_date"
+    _COLS = ("id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at,session_date,"
+             "detail,progress,stage_started_at")
+    # Entering a new stage clears the previous stage's progress.
+    _NEW_STAGE = "updated_at=?, stage_started_at=?, detail=NULL, progress=NULL"
+
+    @staticmethod
+    def _stamp() -> tuple[str, str]:
+        now = _now()
+        return now, now
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -122,8 +138,8 @@ class JobStore:
                 ).fetchone()
                 if row:
                     self._db.execute(
-                        "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE id=?",
-                        (RUNNING, "starting", _now(), row[0]),
+                        f"UPDATE jobs SET status=?, stage=?, {self._NEW_STAGE} WHERE id=?",
+                        (RUNNING, "starting", *self._stamp(), row[0]),
                     )
                     self._db.commit()
                     job = self._row(row)
@@ -134,22 +150,30 @@ class JobStore:
 
     def set_stage(self, job_id: str, stage: str) -> None:
         with self._lock:
-            self._db.execute("UPDATE jobs SET stage=?, updated_at=? WHERE id=?", (stage, _now(), job_id))
+            self._db.execute(f"UPDATE jobs SET stage=?, {self._NEW_STAGE} WHERE id=?",
+                             (stage, *self._stamp(), job_id))
+            self._db.commit()
+
+    def set_progress(self, job_id: str, detail: str | None, progress: float | None) -> None:
+        """Progress within the current stage; doesn't move stage_started_at."""
+        with self._lock:
+            self._db.execute("UPDATE jobs SET detail=?, progress=?, updated_at=? WHERE id=?",
+                             (detail, progress, _now(), job_id))
             self._db.commit()
 
     def finish(self, job_id: str, result: dict) -> None:
         with self._lock:
             self._db.execute(
-                "UPDATE jobs SET status=?, stage=?, result=?, updated_at=? WHERE id=?",
-                (DONE, DONE, json.dumps(result), _now(), job_id),
+                f"UPDATE jobs SET status=?, stage=?, result=?, {self._NEW_STAGE} WHERE id=?",
+                (DONE, DONE, json.dumps(result), *self._stamp(), job_id),
             )
             self._db.commit()
 
     def fail(self, job_id: str, error: str) -> None:
         with self._lock:
             self._db.execute(
-                "UPDATE jobs SET status=?, stage=?, error=?, updated_at=? WHERE id=?",
-                (ERROR, ERROR, error, _now(), job_id),
+                f"UPDATE jobs SET status=?, stage=?, error=?, {self._NEW_STAGE} WHERE id=?",
+                (ERROR, ERROR, error, *self._stamp(), job_id),
             )
             self._db.commit()
 
@@ -163,8 +187,8 @@ class JobStore:
         """On startup: re-queue interrupted jobs, drop half-uploaded ones."""
         with self._cv:
             n = self._db.execute(
-                "UPDATE jobs SET status=?, stage=?, updated_at=? WHERE status=?",
-                (QUEUED, QUEUED, _now(), RUNNING),
+                f"UPDATE jobs SET status=?, stage=?, {self._NEW_STAGE} WHERE status=?",
+                (QUEUED, QUEUED, *self._stamp(), RUNNING),
             ).rowcount
             stale = [r[0] for r in self._db.execute("SELECT id FROM jobs WHERE status='uploading'")]
             self._db.execute("DELETE FROM jobs WHERE status='uploading'")

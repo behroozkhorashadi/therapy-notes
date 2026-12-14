@@ -124,7 +124,7 @@ class ToneASR:
         self._vad = EnergyVAD()
         self.unloads = 0
 
-    def transcribe(self, audio: np.ndarray, track: int = 0) -> list[Word]:
+    def transcribe(self, audio: np.ndarray, track: int = 0, on_progress=None) -> list[Word]:
         words = []
         for r in self._vad.speech_regions(audio):
             t = r.start

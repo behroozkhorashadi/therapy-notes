@@ -6,15 +6,23 @@ the transcript.
 from __future__ import annotations
 
 import gc
+import importlib
+import logging
 import tempfile
 import threading
 from pathlib import Path
-from typing import Protocol
+from types import SimpleNamespace
+from typing import Callable, Optional, Protocol
 
 import numpy as np
 
 from ..common.audio import SAMPLE_RATE, write_flac
 from .speakers.align import Word
+
+log = logging.getLogger(__name__)
+
+# Called with the fraction (0–1) of the current track transcribed so far.
+ProgressFn = Optional[Callable[[float], None]]
 
 # Whisper treats this as preceding context, which biases its vocabulary toward
 # clinical terms without fine-tuning. (Parakeet has no equivalent.)
@@ -41,9 +49,34 @@ CLINICAL_PROMPT = (
 class ASR(Protocol):
     name: str
 
-    def transcribe(self, audio: np.ndarray, track: int = 0) -> list[Word]: ...
+    def transcribe(self, audio: np.ndarray, track: int = 0, on_progress: ProgressFn = None) -> list[Word]: ...
 
     def unload(self) -> None: ...
+
+
+class _ProgressBar:
+    """Stands in for the tqdm bar mlx_whisper drives (it counts audio frames)."""
+
+    def __init__(self, report: Callable[[float], None], total=None, **_ignored) -> None:
+        self._report, self._total, self._n, self._last = report, total or 0, 0, -1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+    def update(self, n: int = 1) -> None:
+        self._n += n
+        if self._total <= 0:
+            return
+        pct = min(100, int(100 * self._n / self._total))
+        if pct != self._last:  # at most ~100 reports per track
+            self._last = pct
+            try:
+                self._report(pct / 100)
+            except Exception:  # noqa: BLE001 — progress is cosmetic; never break transcription
+                log.warning("progress callback failed", exc_info=True)
 
 
 class WhisperASR:
@@ -52,21 +85,32 @@ class WhisperASR:
         self._model = model
         self._lock = threading.Lock()
 
-    def transcribe(self, audio: np.ndarray, track: int = 0) -> list[Word]:
+    def transcribe(self, audio: np.ndarray, track: int = 0, on_progress: ProgressFn = None) -> list[Word]:
         import mlx_whisper
 
         if len(audio) < SAMPLE_RATE // 10:
             return []
         with self._lock:
-            result = mlx_whisper.transcribe(
-                audio,
-                path_or_hf_repo=self._model,
-                language="en",
-                word_timestamps=True,
-                initial_prompt=CLINICAL_PROMPT,
-                condition_on_previous_text=False,  # limits hallucination loops
-                hallucination_silence_threshold=2.0,
-            )
+            # mlx_whisper has no progress callback, only a tqdm bar over audio frames
+            # (`tqdm.tqdm(total=..., ...)` / `pbar.update(...)`), so swap in our own bar
+            # for the duration of the call. Safe under self._lock: one call at a time.
+            mod = importlib.import_module("mlx_whisper.transcribe")
+            real_tqdm = getattr(mod, "tqdm", None)
+            if on_progress is not None and real_tqdm is not None:
+                mod.tqdm = SimpleNamespace(tqdm=lambda *a, **kw: _ProgressBar(on_progress, **kw))
+            try:
+                result = mlx_whisper.transcribe(
+                    audio,
+                    path_or_hf_repo=self._model,
+                    language="en",
+                    word_timestamps=True,
+                    initial_prompt=CLINICAL_PROMPT,
+                    condition_on_previous_text=False,  # limits hallucination loops
+                    hallucination_silence_threshold=2.0,
+                )
+            finally:
+                if real_tqdm is not None:
+                    mod.tqdm = real_tqdm
         words = []
         for seg in result.get("segments", []):
             for w in seg.get("words", []):
@@ -96,7 +140,8 @@ class ParakeetASR:
         self._model = None
         self._lock = threading.Lock()
 
-    def transcribe(self, audio: np.ndarray, track: int = 0) -> list[Word]:
+    def transcribe(self, audio: np.ndarray, track: int = 0, on_progress: ProgressFn = None) -> list[Word]:
+        # No progress hook here: the job reports per-track progress only.
         from parakeet_mlx import from_pretrained
 
         if len(audio) < SAMPLE_RATE // 10:

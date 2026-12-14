@@ -358,3 +358,84 @@ def test_session_date_is_validated_and_kept(client, wav):
     assert client.get(f"/v1/jobs/{job}", headers=AUTH_A).json()["session_date"] == "2026-11-20"
     res = _wait(client, job)
     assert res["review"]["unannotated_notes"].startswith("NOTES for")
+
+
+# ── Progress reporting ────────────────────────────────────────────────────────
+
+
+def test_pipeline_reports_per_track_progress(server_config, wav):
+    from therapy_notes.server.pipeline import process_audio
+
+    services = make_services(server_config)
+    inner = services.asr
+
+    class HalfwayASR:
+        name = inner.name
+
+        def transcribe(self, audio, track=0, on_progress=None):
+            on_progress(0.5)
+            return inner.transcribe(audio, track)
+
+        def unload(self):
+            inner.unload()
+
+    services.asr = HalfwayASR()
+    seen = []
+    tracks = [wav("a.wav", conversation(SESSION)), wav("b.wav", conversation(SESSION))]
+    process_audio(services, user_id="therapist", track_paths=tracks, couples=False, generate_notes=False,
+                  on_progress=lambda detail, frac: seen.append((detail, frac)))
+    assert seen == [("track 1 of 2", 0.0), ("track 1 of 2", 0.25),
+                    ("track 2 of 2", 0.5), ("track 2 of 2", 0.75)]
+
+
+def test_job_status_exposes_progress_and_new_stage_clears_it(server_config):
+    jobs = JobStore(server_config.data_dir)
+    job = jobs.create("therapist", False, ["a.flac"])
+    jobs.set_stage(job.id, "transcribing")
+    started = jobs.get(job.id).stage_started_at
+    jobs.set_progress(job.id, "track 2 of 2", 0.6)
+    s = jobs.get(job.id).public()
+    assert (s["stage"], s["detail"], s["progress"]) == ("transcribing", "track 2 of 2", 0.6)
+    assert s["stage_started_at"] == started  # progress doesn't restart the stage clock
+    jobs.set_stage(job.id, "writing_notes")
+    s = jobs.get(job.id).public()
+    assert (s["detail"], s["progress"]) == (None, None)
+    assert s["stage_started_at"] >= started
+    jobs.close()
+
+
+def test_whisper_progress_bar_shim_reports_whole_percents():
+    from therapy_notes.server.asr import _ProgressBar
+
+    seen = []
+    with _ProgressBar(seen.append, total=1000, unit="frames", disable=True) as bar:
+        for _ in range(10):
+            bar.update(3)   # 0.3% steps: only whole-percent changes are reported
+        bar.update(2000)    # mlx_whisper can overshoot on the last segment
+    assert seen == [0.0, 0.01, 0.02, 0.03, 1.0]
+
+
+def test_whisper_progress_bar_shim_survives_bad_callback():
+    from therapy_notes.server.asr import _ProgressBar
+
+    def boom(_):
+        raise RuntimeError("db locked")
+
+    _ProgressBar(boom, total=10).update(5)  # must not raise into transcription
+
+
+def test_job_store_upgrades_old_database(server_config):
+    import sqlite3
+
+    server_config.data_dir.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(server_config.data_dir / "jobs.sqlite3")
+    db.execute("""CREATE TABLE jobs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, status TEXT NOT NULL,
+        stage TEXT NOT NULL, error TEXT, couples INTEGER NOT NULL, tracks TEXT NOT NULL, result TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    db.execute("INSERT INTO jobs VALUES ('old','therapist','running','transcribing',NULL,0,'[]',NULL,'t','t')")
+    db.commit()
+    db.close()
+    jobs = JobStore(server_config.data_dir)
+    s = jobs.get("old").public()
+    assert (s["stage"], s["detail"], s["progress"], s["session_date"]) == ("transcribing", None, None, None)
+    jobs.close()

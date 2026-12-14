@@ -51,6 +51,7 @@ class Worker:
                 couples=job.couples,
                 session_date=job.session_date or _local_date(job.created_at),
                 on_stage=lambda s: self._jobs.set_stage(job.id, s),
+                on_progress=lambda detail, frac: self._jobs.set_progress(job.id, detail, frac),
             )
             self._jobs.finish(job.id, result)
             log.info("job %s done in %.1fs", job.id, time.monotonic() - started)
