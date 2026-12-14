@@ -144,6 +144,10 @@ class ServerAPI:
         if resp.status_code != 404:
             _raise_for(resp)
 
+    def send_logs(self, batch: dict) -> None:
+        """Upload diagnostic log records (see client/logship.py)."""
+        _raise_for(self._client.post("/v1/client-logs", json=batch))
+
     def transcribe_test(self, audio: Path) -> dict:
         with audio.open("rb") as fh:
             resp = self._client.post("/v1/transcribe-test", files={"audio": (audio.name, fh)}, timeout=300.0)

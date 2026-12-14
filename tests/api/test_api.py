@@ -464,3 +464,59 @@ def test_job_store_upgrades_old_database(server_config):
     s = jobs.get("old").public()
     assert (s["stage"], s["detail"], s["progress"], s["session_date"]) == ("transcribing", None, None, None)
     jobs.close()
+
+
+# ── Client diagnostics ────────────────────────────────────────────────────────
+
+
+def test_client_logs_are_collected(client, caplog):
+    import logging
+
+    batch = {"host": "laptop", "app_version": "0.1.0+abc", "dropped": 3, "records": [
+        {"ts": "2026-12-14T09:00:00.000-08:00", "level": "INFO", "logger": "uploader", "msg": "uploaded in 40s"},
+        {"ts": "2026-12-14T09:01:00.000-08:00", "level": "WARNING", "logger": "app",
+         "msg": "client track silent\n2026-01-01 ERROR fake injected line"},
+    ]}
+    with caplog.at_level(logging.WARNING):
+        r = client.post("/v1/client-logs", headers=AUTH_A, json=batch)
+    assert r.status_code == 204
+    text = (client.services.config.data_dir / "client.log").read_text()
+    assert "INFO [therapist@laptop v0.1.0+abc] uploader: uploaded in 40s" in text
+    assert "dropped 3 log records" in text
+    assert "\n    2026-01-01 ERROR fake injected line" in text  # continuation lines are indented
+    assert "client therapist@laptop" in caplog.text and "client track silent" in caplog.text  # copied to server.log
+
+
+def test_client_logs_require_auth_and_bounded_batches(client):
+    rec = {"ts": "t", "level": "INFO", "logger": "x", "msg": "m"}
+    assert client.post("/v1/client-logs", json={"records": [rec]}).status_code == 401
+    too_many = {"records": [rec] * 501}
+    assert client.post("/v1/client-logs", headers=AUTH_A, json=too_many).status_code == 422
+
+
+def test_client_logging_reaches_server_end_to_end(client, tmp_path, monkeypatch):
+    import logging
+    import sys
+    import threading
+
+    from therapy_notes.client import logship
+
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", list(root.handlers))  # setup() replaces them; restore after
+    monkeypatch.setattr(root, "level", root.level)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+
+    def send(batch):
+        r = client.post("/v1/client-logs", headers=AUTH_A, json=batch)
+        assert r.status_code == 204, r.text
+
+    shipper = logship.setup(tmp_path / "logs", send, interval_s=3600)
+    try:
+        logging.getLogger("therapy_notes.client.uploader").info("2026-12-14_09-00-00 uploaded in 41s")
+        assert shipper.flush()
+    finally:
+        shipper.stop(flush_timeout=1)
+    text = (client.services.config.data_dir / "client.log").read_text()
+    assert "therapy_notes.client.uploader: 2026-12-14_09-00-00 uploaded in 41s" in text
+    assert "uploaded in 41s" in (tmp_path / "logs" / "client.log").read_text()  # local copy too

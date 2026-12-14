@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 
 from ..common.audio import AudioDecodeError, load_audio
+from .client_logs import ClientLogBatch, ClientLogSink
 from .jobs import DONE, ERROR, JobStore
 from .logutil import mark_safe_message
 from .pipeline import Services, process_audio
@@ -70,6 +71,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
     cfg = services.config
     worker = Worker(services, jobs)
     max_bytes = cfg.max_upload_mb << 20
+    client_logs = ClientLogSink(cfg.data_dir, max_mb=cfg.log_max_mb, backups=cfg.log_backups)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -106,6 +108,13 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
                     return user_id
         raise HTTPException(401, detail={"error": "unauthorized", "message": "Missing or invalid token"},
                             headers={"WWW-Authenticate": "Bearer"})
+
+    # ── Client diagnostics ────────────────────────────────────────────────────
+
+    @app.post("/v1/client-logs", status_code=204)
+    def receive_client_logs(batch: ClientLogBatch, user_id: str = Depends(current_user)):
+        client_logs.write(user_id, batch)
+        return Response(status_code=204)
 
     # ── Health ────────────────────────────────────────────────────────────────
 

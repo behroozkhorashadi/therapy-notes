@@ -4,6 +4,7 @@
 # ── Sessions / server data — contain PHI, never commit ────────────────────────
 sessions/
 server_data/
+logs/
 .env.server
 !sessions/.gitkeep
 

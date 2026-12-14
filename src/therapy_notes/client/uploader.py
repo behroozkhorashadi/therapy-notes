@@ -19,6 +19,7 @@ import httpx
 import soundfile as sf
 
 from ..common.audio import wav_to_flac
+from ..common.logsafe import log_failure
 from .server_api import ServerAPI, ServerError
 
 log = logging.getLogger(__name__)
@@ -137,6 +138,8 @@ class SessionUploader:
         write_state(session_dir, stage=PENDING, tracks=[t.with_suffix(".flac").name for t in tracks],
                     wavs=[t.name for t in tracks], couples=couples, job_id=None, error=None,
                     session_date=session_date_for(session_dir), duration_s=audio_duration(tracks))
+        log.info("%s queued: %d track(s), %.1f min, couples=%s", session_dir.name, len(tracks),
+                 (read_state(session_dir).get("duration_s") or 0) / 60, couples)
         self.start(session_dir)
 
     def is_active(self, session_dir: Path) -> bool:
@@ -168,6 +171,7 @@ class SessionUploader:
         if not state:
             self.enqueue(session_dir, _ordered_wavs(session_dir), couples=False)
             return True
+        log.info("%s retry requested (was %s)", session_dir.name, state.get("stage"))
         if state.get("stage") == FAILED:
             # The old server job (if any) failed or is unusable; send the audio again.
             write_state(session_dir, stage=PENDING, job_id=None, error=None)
@@ -182,6 +186,8 @@ class SessionUploader:
             if read_state(d).get("stage") in (PENDING, SUBMITTED):
                 self.start(d)
                 resumed.append(d)
+        if resumed:
+            log.info("resuming %d unfinished session(s): %s", len(resumed), ", ".join(d.name for d in resumed))
         return resumed
 
     def start(self, session_dir: Path) -> threading.Thread | None:
@@ -219,19 +225,29 @@ class SessionUploader:
                 if not _retryable(exc):
                     raise
                 self._status(session_dir, f"Server unreachable · retrying {what} in {int(delay)}s")
-                log.warning("%s failed (%s); retrying in %.0fs", what, type(exc).__name__, delay)
+                detail = f"HTTP {exc.status} {exc.error}" if isinstance(exc, ServerError) else type(exc).__name__
+                log.warning("%s %s failed (%s); retrying in %.0fs", session_dir.name, what, detail, delay)
                 self._sleep(delay)
                 delay = min(delay * 2, self._max_backoff)
 
     def process(self, session_dir: Path, api: ServerAPI) -> None:
         state = read_state(session_dir)
+        name = session_dir.name
+        started = time.monotonic()
         try:
             if state.get("stage") == PENDING:
                 tracks = [session_dir / n for n in state["tracks"]]
                 for wav, flac in zip(state.get("wavs", []), tracks):
                     if not flac.exists():  # lossless, ~half the upload size
                         self._status(session_dir, "Compressing audio")
+                        t0 = time.monotonic()
                         wav_to_flac(session_dir / wav, flac)
+                        log.info("%s compressed %s: %.1f -> %.1f MB in %.0fs", name, wav,
+                                 (session_dir / wav).stat().st_size / (1 << 20), flac.stat().st_size / (1 << 20),
+                                 time.monotonic() - t0)
+                total_mb = sum(t.stat().st_size for t in tracks) / (1 << 20)
+                log.info("%s uploading %d track(s), %.1f MB", name, len(tracks), total_mb)
+                t0 = time.monotonic()
                 self._status(session_dir, "Uploading · 0%")
                 last_pct = [0]
 
@@ -245,12 +261,19 @@ class SessionUploader:
                                        lambda: api.submit_job(tracks, state.get("couples", False),
                                                               state.get("session_date"), upload_progress))
                 state = write_state(session_dir, stage=SUBMITTED, job_id=job["job_id"])
+                elapsed = time.monotonic() - t0
+                log.info("%s uploaded in %.0fs (%.1f MB/s) as job %s", name, elapsed,
+                         total_mb / max(elapsed, 0.001), job["job_id"][:8])
 
             if state.get("stage") != SUBMITTED:
                 return
             job_id = state["job_id"]
+            last_stage = None
             while True:
                 status = self._with_retry(session_dir, "status check", lambda: api.job_status(job_id))
+                if status.get("stage") != last_stage:  # one line per stage, not per poll
+                    last_stage = status.get("stage")
+                    log.info("%s job %s: %s", name, job_id[:8], last_stage)
                 if status["status"] == "done":
                     break
                 if status["status"] == "error":
@@ -265,8 +288,16 @@ class SessionUploader:
                 api.delete_job(job_id)
             except Exception:  # noqa: BLE001 — server-side retention purge is the backstop
                 log.warning("could not delete job %s on server", job_id)
+            review = result.get("review") or {}
+            log.info("%s done: notes ready after %.0fs in this run (%d review flag(s))", name,
+                     time.monotonic() - started, len(review.get("flags") or []))
             self._cb.done(session_dir, result.get("notes") or "", notes_path)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, ServerError):
+                # The message can quote session content (it may be the server's job error): code only.
+                log.warning("%s failed: HTTP %d %s", name, exc.status, exc.error)
+            else:
+                log_failure(log, f"{name} failed", exc)
             if isinstance(exc, ServerError) and exc.error == "not_notes_server":
                 # Misconfigured server, not a bad session: stop now, but keep the
                 # stage so the next app launch retries once the server is fixed.

@@ -37,6 +37,8 @@ the client's Zoom audio as audio_client.wav. The transcriber then produces
 a speaker-labelled transcript: Therapist: … / Client: …
 """
 
+import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +47,9 @@ from typing import Callable, Optional
 import numpy as np
 import scipy.io.wavfile as wavfile
 import sounddevice as sd
+
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -75,6 +80,8 @@ class AudioRecorder:
         self._recording = False
         self._primary_chunks: list[np.ndarray] = []
         self._loopback_chunks: list[np.ndarray] = []
+        self._loopback_peak = 0                 # largest |sample| on the loopback track so far
+        self._status_flags = 0                  # callbacks reporting overflow/underflow
         self._primary_stream: Optional[sd.InputStream] = None
         self._loopback_stream: Optional[sd.InputStream] = None
         self._session_dir: Optional[Path] = None
@@ -91,6 +98,8 @@ class AudioRecorder:
         self._recording = True
         self._primary_chunks = []
         self._loopback_chunks = []
+        self._loopback_peak = 0
+        self._status_flags = 0
 
         self._primary_stream = sd.InputStream(
             device=self.primary_device,
@@ -111,6 +120,8 @@ class AudioRecorder:
             )
             self._loopback_stream.start()
 
+        log.info("%s recording: mic=%r loopback=%r", session_dir.name, self.primary_device or "system default",
+                 self.loopback_device)
         return self._session_dir
 
     def stop(self) -> RecordingResult:
@@ -140,6 +151,15 @@ class AudioRecorder:
             client_path = session_dir / "audio_client.wav"
             wavfile.write(str(client_path), SAMPLE_RATE, loopback.flatten())
 
+        peak = self._loopback_peak
+        log.info("%s stopped: mic %.1f min, client track %s, peak %s dBFS, %d audio glitch callback(s)",
+                 session_dir.name, len(primary) / SAMPLE_RATE / 60,
+                 f"{len(loopback) / SAMPLE_RATE / 60:.1f} min" if client_path else "none",
+                 f"{20 * math.log10(peak / 32768):.0f}" if peak else "-inf (digital silence)",
+                 self._status_flags)
+        if client_path and not peak:
+            log.warning("%s: client track is pure digital silence — loopback not receiving call audio",
+                        session_dir.name)
         return RecordingResult(
             therapist_path=therapist_path,
             client_path=client_path,
@@ -150,11 +170,22 @@ class AudioRecorder:
     def session_dir(self) -> Optional[Path]:
         return self._session_dir
 
+    @property
+    def has_loopback(self) -> bool:
+        return self._loopback_stream is not None
+
+    @property
+    def loopback_peak(self) -> int:
+        """Peak |sample| (int16) on the client track since start; 0 means pure digital silence."""
+        return self._loopback_peak
+
     # ── Stream callbacks (called from audio thread) ───────────────────────────
 
     def _primary_cb(self, indata: np.ndarray, frames: int, time, status) -> None:
         if not self._recording:
             return
+        if status:
+            self._status_flags += 1
         chunk = indata.copy()
         self._primary_chunks.append(chunk)
         if self.on_level:
@@ -163,7 +194,11 @@ class AudioRecorder:
 
     def _loopback_cb(self, indata: np.ndarray, frames: int, time, status) -> None:
         if self._recording:
+            if status:
+                self._status_flags += 1
             self._loopback_chunks.append(indata.copy())
+            if len(indata):  # int() first: abs(int16 -32768) overflows
+                self._loopback_peak = max(self._loopback_peak, int(indata.max()), -int(indata.min()))
 
     # ── Utility ───────────────────────────────────────────────────────────────
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import subprocess
 import sys
@@ -23,14 +24,20 @@ from PyQt6.QtWidgets import (
 )
 
 from ..audio.recorder import AudioRecorder
+from ..audio.system_output import SessionOutput
+from ...common.logsafe import log_failure
 from ..config import config
 from ..server_api import ServerAPI
 from ..uploader import Callbacks, SessionUploader
 from .sessions_window import SessionsWindow
 from .setup_window import SetupWindow
 
+log = logging.getLogger(__name__)
+
 WIDTH = 420
 MAX_ACTIVITY_LINES = 2   # in-progress sessions shown before "+N more"
+OUTPUT_CHECK_EVERY_S = 5        # how often to confirm sound still goes to the capture device
+SILENT_CLIENT_WARN_AFTER_S = 60  # pure digital silence this long into a session = not routed
 
 _BTN_START = """
     QPushButton {
@@ -87,6 +94,11 @@ class TherapyNotesApp(QWidget):
         self._activity: dict[str, str] = {}             # session dir -> latest status (in progress)
         self._last_result: tuple[str, str] | None = None  # ("done"|"failed", text)
         self._sessions_win: SessionsWindow | None = None
+        # Only meaningful when the client's voice is captured via a loopback device.
+        self._output = (SessionOutput(config.system_output_device, config.auto_switch_output)
+                        if config.audio_loopback_device else None)
+        self._output_warning = ""   # sound is not going to the capture device
+        self._silence_warning = ""  # the client track is recording nothing
 
         self._signals = _Signals()
         self._signals.status.connect(self._on_status)
@@ -112,6 +124,10 @@ class TherapyNotesApp(QWidget):
         self._activity_timer.timeout.connect(self._render_activity)
         self._activity_timer.start()
 
+        log.info("config: server=%s mic=%r loopback=%r output=%r auto_switch=%s duration=%dmin keep_audio=%s",
+                 config.server_url or "(unset)", config.audio_primary_device, config.audio_loopback_device,
+                 config.system_output_device, config.auto_switch_output, config.session_duration_minutes,
+                 config.keep_local_audio)
         self._build_ui()
         self._check_config()
         # Finish any uploads interrupted by a network outage or app restart.
@@ -160,6 +176,16 @@ class TherapyNotesApp(QWidget):
         self._couples_cb.setSizePolicy(keep_space)
         layout.addWidget(self._couples_cb, alignment=Qt.AlignmentFlag.AlignHCenter)
 
+        # Recording problems: part of the primary task, so above the divider.
+        self._warning_lbl = QLabel()
+        self._warning_lbl.setWordWrap(True)
+        self._warning_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._warning_lbl.setStyleSheet(
+            "color: #c0392b; background: rgba(231, 76, 60, 0.12); border-radius: 6px; "
+            "padding: 6px; font-size: 12px;")
+        self._warning_lbl.setVisible(False)
+        layout.addWidget(self._warning_lbl)
+
         # ── Secondary: background processing ──
         self._divider = QFrame()
         self._divider.setFrameShape(QFrame.Shape.HLine)
@@ -201,7 +227,7 @@ class TherapyNotesApp(QWidget):
             self._state_lbl.setStyleSheet(_STATE_SETUP)
             self._btn.setEnabled(False)
             for e in errors:
-                print(f"[config] {e}")
+                log.warning("config: %s", e)
             # Auto-open setup on first launch when not configured
             QTimer.singleShot(300, self._open_setup)
 
@@ -249,7 +275,12 @@ class TherapyNotesApp(QWidget):
     def _start_session(self) -> None:
         self._running = True
         self._elapsed = 0
-        self._recorder.start()
+        session_dir = self._recorder.start()
+        self._silence_warning = ""
+        check = self._output.engage() if self._output else None
+        self._output_warning = check.message if check else ""
+        log.info("%s started: couples=%s sound output=%r", session_dir.name, self._couples_cb.isChecked(),
+                 check.current if check else None)
         self._last_result = None  # old "notes ready" news is stale once a new session starts
         self._btn.setText("■  Stop Session")
         self._btn.setStyleSheet(_BTN_STOP)
@@ -258,12 +289,19 @@ class TherapyNotesApp(QWidget):
         self._state_lbl.setStyleSheet(_STATE_RECORDING)
         self._timer_lbl.setText(self._fmt(0))
         self._tick_timer.start()
+        self._render_warning()
         self._render_activity()
 
     def _stop_session(self) -> None:
         self._running = False
         self._tick_timer.stop()
         recording = self._recorder.stop()
+        log.info("%s stopped by %s after %d:%02d", recording.session_dir.name,
+                 "timer" if self._elapsed >= self._total_seconds else "user", *divmod(self._elapsed, 60))
+        if self._output:
+            self._output.restore()
+        self._output_warning = self._silence_warning = ""
+        self._render_warning()
 
         # Reset immediately so the next session can start right away.
         self._btn.setText("●  Start New Session")
@@ -280,6 +318,7 @@ class TherapyNotesApp(QWidget):
         try:
             self._uploader.enqueue(recording.session_dir, tracks, self._couples_cb.isChecked())
         except Exception as exc:  # noqa: BLE001 — audio stays on disk either way
+            log_failure(log, f"{recording.session_dir.name}: could not queue upload", exc)
             self._on_error(str(recording.session_dir), f"Could not queue upload: {exc}")
         self._render_activity()
 
@@ -288,6 +327,34 @@ class TherapyNotesApp(QWidget):
         self._timer_lbl.setText(self._fmt(self._elapsed))
         if self._elapsed >= self._total_seconds:
             self._stop_session()
+            return
+        self._check_capture()
+
+    def _check_capture(self) -> None:
+        """Catch an unrouted client track while the session can still be saved."""
+        if self._output and self._elapsed % OUTPUT_CHECK_EVERY_S == 0:
+            self._output_warning = self._output.check().message
+        if self._recorder.has_loopback:
+            if self._recorder.loopback_peak > 0:
+                self._silence_warning = ""
+            elif self._elapsed >= SILENT_CLIENT_WARN_AFTER_S:
+                self._silence_warning = (
+                    "No sound from the call so far — the client's voice isn't being recorded. "
+                    f"In Zoom → Settings → Audio, set Speaker to 'Same as System' or "
+                    f"'{config.system_output_device}'.")
+        self._render_warning()
+
+    def _render_warning(self) -> None:
+        # A wrong output explains the silence too, so show it alone when present.
+        text = self._output_warning or self._silence_warning
+        if text != self._warning_lbl.text():
+            if text:
+                log.warning("shown to user at %d:%02d: %s", *divmod(self._elapsed, 60), text)
+            else:
+                log.info("recording warning cleared at %d:%02d", *divmod(self._elapsed, 60))
+            self._warning_lbl.setText(text)
+            self._warning_lbl.setVisible(bool(text))
+            self.setFixedHeight(self.sizeHint().height())
 
     # ── Background processing (main thread) ───────────────────────────────────
 
@@ -305,8 +372,7 @@ class TherapyNotesApp(QWidget):
     def _on_error(self, session_dir: str, message: str) -> None:
         self._activity.pop(session_dir, None)
         self._last_result = ("failed", f"⚠  {self._session_label(session_dir)} · failed — see Sessions")
-        self._render_activity()
-        print(f"[error] {message}")
+        self._render_activity()  # details were logged (content-free) by the uploader
 
     def _render_activity(self) -> None:
         # Drop sessions whose worker has finished (done/error signals clear the rest).
@@ -389,8 +455,23 @@ def _esc(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _send_logs(batch: dict) -> None:
+    api = ServerAPI(config.server_url, config.server_token, timeout=15.0)  # current settings each time
+    try:
+        api.send_logs(batch)
+    finally:
+        api.close()
+
+
 def run() -> None:
+    from .. import logship
+
+    shipper = logship.setup(config.log_dir, _send_logs if config.ship_logs and config.server_url else None,
+                            interval_s=config.log_ship_interval_s)
+    log.info("client %s starting; %s", logship.app_version(), logship.environment_summary())
     app = QApplication(sys.argv)
+    if shipper:
+        app.aboutToQuit.connect(shipper.stop)  # one last send on quit
     window = TherapyNotesApp()
     window.show()
     sys.exit(app.exec())

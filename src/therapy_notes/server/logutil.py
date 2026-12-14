@@ -16,7 +16,6 @@ import contextvars
 import logging
 import logging.handlers
 import re
-import traceback
 from pathlib import Path
 
 FORMAT = "%(asctime)s %(levelname)s %(name)s%(job)s: %(message)s"
@@ -41,9 +40,9 @@ class _JobFilter(logging.Filter):
         return True
 
 
-# Client status polls (every few seconds per job) and health checks. Successful
-# ones carry no information; failures still get through.
-_QUIET_PATH = re.compile(r'"GET /v1/(health|jobs/[0-9a-f]+) HTTP/[\d.]+" 2\d\d')
+# Client status polls (every few seconds per job), health checks and log uploads
+# (every minute). Successful ones carry no information; failures still get through.
+_QUIET_PATH = re.compile(r'"(GET /v1/(health|jobs/[0-9a-f]+)|POST /v1/client-logs) HTTP/[\d.]+" 2\d\d')
 
 
 class _QuietAccessFilter(logging.Filter):
@@ -76,32 +75,5 @@ def setup(log_file: Path | None, *, level: str = "INFO", max_mb: int = 5, backup
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-# Exception types whose messages are ours and never contain session content.
-_SAFE_MESSAGE_TYPES: tuple[type[BaseException], ...] = ()
-
-
-def mark_safe_message(*types: type[BaseException]) -> None:
-    global _SAFE_MESSAGE_TYPES
-    _SAFE_MESSAGE_TYPES = _SAFE_MESSAGE_TYPES + types
-
-
-def describe(exc: BaseException) -> str:
-    """``Type: message`` for known-safe types, else just ``Type``."""
-    import httpx  # transport errors name the (local) Ollama URL, never content
-
-    name = type(exc).__name__
-    if isinstance(exc, (*_SAFE_MESSAGE_TYPES, httpx.HTTPError, OSError)):
-        return f"{name}: {exc}"
-    return name
-
-
-def log_failure(logger: logging.Logger, what: str, exc: BaseException, level: int = logging.ERROR) -> None:
-    """Log a failure with its stack (file:line function) but no unsafe message."""
-    frames = traceback.extract_tb(exc.__traceback__)
-    chain, cause = [], exc.__cause__ or exc.__context__
-    while cause is not None and len(chain) < 3:
-        chain.append(describe(cause))
-        cause = cause.__cause__ or cause.__context__
-    stack = "\n".join(f"    {Path(f.filename).name}:{f.lineno} in {f.name}" for f in frames[-12:])
-    caused = f" (caused by {' <- '.join(chain)})" if chain else ""
-    logger.log(level, "%s: %s%s\n%s", what, describe(exc), caused, stack)
+# Shared with the client; re-exported so server code keeps importing from here.
+from ..common.logsafe import describe, log_failure, mark_safe_message  # noqa: E402,F401

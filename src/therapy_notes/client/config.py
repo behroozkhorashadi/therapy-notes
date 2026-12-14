@@ -35,12 +35,23 @@ class ClientConfig:
     # ── Audio devices (None = system default) ─────────────────────────────────
     audio_primary_device: Optional[str] = field(default_factory=lambda: _opt("AUDIO_PRIMARY_DEVICE"))
     audio_loopback_device: Optional[str] = field(default_factory=lambda: _opt("AUDIO_LOOPBACK_DEVICE"))
+    # Multi-Output Device that sends call audio to both the speakers and the loopback.
+    system_output_device: str = field(default_factory=lambda: _s("AUDIO_SYSTEM_OUTPUT_DEVICE", "Therapy Output"))
+    # Switch the Mac's sound output to it for each session, and back afterwards.
+    auto_switch_output: bool = field(default_factory=lambda: _b("AUTO_SWITCH_OUTPUT", True))
 
     # ── Paths / retention ─────────────────────────────────────────────────────
     sessions_dir: Path = field(default_factory=lambda: Path(_s("SESSIONS_DIR", "./sessions")))
     # Local audio is always deleted once the server has finished the notes.
     # Set to true to also keep it (e.g. while evaluating accuracy).
     keep_local_audio: bool = field(default_factory=lambda: _b("KEEP_LOCAL_AUDIO"))
+
+    # ── Diagnostics ───────────────────────────────────────────────────────────
+    # Logs (events, timings, levels, error types — never session content) are
+    # kept in LOG_DIR and sent to the server so problems can be diagnosed there.
+    log_dir: Path = field(default_factory=lambda: Path(_s("LOG_DIR", "./logs")))
+    ship_logs: bool = field(default_factory=lambda: _b("SHIP_LOGS", True))
+    log_ship_interval_s: int = field(default_factory=lambda: int(_s("LOG_SHIP_INTERVAL_S", "60")))
 
     def validate(self) -> list[str]:
         errors: list[str] = []
