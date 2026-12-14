@@ -185,3 +185,85 @@ def test_non_json_error_response_is_explained():
         _raise_for(resp)
     assert ei.value.status == 501 and ei.value.error == "not_notes_server"
     assert "devbox:8765" in str(ei.value)
+
+
+def _wait_stage(d, stage):
+    for _ in range(300):
+        if read_state(d).get("stage") == stage:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"stage is {read_state(d).get('stage')}, wanted {stage}")
+
+
+def test_describe_job_shows_track_percent_and_elapsed():
+    from datetime import datetime, timedelta, timezone
+
+    from therapy_notes.client.uploader import describe_job
+
+    started = (datetime.now(timezone.utc) - timedelta(minutes=12, seconds=5)).isoformat()
+    assert describe_job({"stage": "transcribing", "detail": "track 1 of 2", "progress": 0.437,
+                         "stage_started_at": started}) == \
+        "Transcribing on server… (track 1 of 2, 43%, 12 min)"
+    assert describe_job({"stage": "queued", "detail": None, "progress": None,
+                         "stage_started_at": datetime.now(timezone.utc).isoformat()}) == "Waiting in server queue…"
+    # Older servers: no progress fields; updated_at marks the stage start.
+    assert describe_job({"stage": "transcribing", "updated_at": started}) == "Transcribing on server… (12 min)"
+
+
+def test_status_and_duration_recorded_for_sessions_window(tmp_path):
+    d, wavs = _session(tmp_path)
+    seen_status = []
+    api = FakeAPI(statuses=("transcribing", "done"))
+    up = SessionUploader(lambda: api, Callbacks(status=lambda dd, s: seen_status.append(read_state(dd).get("status_text"))),
+                         poll_interval=0, sleep=lambda s: None)
+    up.enqueue(d, wavs, couples=False)
+    _wait_stage(d, DONE)
+    state = read_state(d)
+    assert round(state["duration_s"]) == 2
+    assert "Transcribing on server…" in seen_status  # visible in state.json while running
+    assert state["status_text"] is None and state["error"] is None
+
+
+def test_retry_failed_session_reuploads(tmp_path):
+    d, wavs = _session(tmp_path)
+    api, events = FakeAPI(submit_error=ServerError(422, "bad_tracks", "nope")), []
+    up = _uploader(api, events)
+    up.enqueue(d, wavs, couples=False)
+    _wait_stage(d, FAILED)
+    for _ in range(100):  # worker thread unregisters just after the error callback
+        if not up.is_active(d):
+            break
+        time.sleep(0.01)
+    assert up.can_retry(d)
+    api.submit_error = None
+    assert up.retry(d)
+    _wait_stage(d, DONE)
+    assert read_state(d)["error"] is None
+    assert len(api.submitted) == 1
+
+
+def test_cannot_retry_done_or_audio_gone(tmp_path):
+    d, wavs = _session(tmp_path)
+    up = _uploader(FakeAPI(), [])
+    write_state(d, stage=DONE, tracks=["audio_therapist.flac"], wavs=["audio_therapist.wav"])
+    assert not up.can_retry(d)
+    write_state(d, stage=FAILED)
+    assert up.can_retry(d)
+    for w in wavs:
+        w.unlink()
+    assert not up.can_retry(d) and not up.retry(d)
+
+
+def test_retry_legacy_session_without_state(tmp_path):
+    d, wavs = _session(tmp_path)
+    api, events = FakeAPI(), []
+    up = _uploader(api, events)
+    assert up.can_retry(d)
+    assert up.retry(d)
+    _wait_stage(d, DONE)
+    assert api.submitted == [(["audio_therapist.flac", "audio_client.flac"], False)]
+    legacy_done = tmp_path / "2026-05-13_11-31-14"
+    legacy_done.mkdir()
+    (legacy_done / "notes.txt").write_text("old notes")
+    (legacy_done / "audio_therapist.wav").write_bytes(b"")
+    assert not up.can_retry(legacy_done)  # already has notes

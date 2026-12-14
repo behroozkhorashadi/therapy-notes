@@ -11,11 +11,12 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 import httpx
+import soundfile as sf
 
 from ..common.audio import wav_to_flac
 from .server_api import ServerAPI, ServerError
@@ -60,6 +61,48 @@ def write_state(session_dir: Path, **updates) -> dict:
     return state
 
 
+def audio_duration(paths: list[Path]) -> float | None:
+    """Longest track length in seconds, from file headers only (cheap)."""
+    durations = []
+    for p in paths:
+        try:
+            durations.append(sf.info(str(p)).duration)
+        except Exception:  # noqa: BLE001 — missing or unreadable file
+            continue
+    return max(durations) if durations else None
+
+
+def _ordered_wavs(session_dir: Path) -> list[Path]:
+    """Recorder tracks, therapist first (the order the server expects)."""
+    return sorted(session_dir.glob("audio_*.wav"), key=lambda p: (p.stem != "audio_therapist", p.name))
+
+
+def _minutes_since(iso: str | None) -> int | None:
+    try:
+        then = datetime.fromisoformat(iso)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return max(0, int((datetime.now(timezone.utc) - then).total_seconds() // 60))
+
+
+def describe_job(status: dict) -> str:
+    """Human status line for a server job, e.g. "Transcribing on server… (track 1 of 2, 43%, 12 min)"."""
+    text = _STAGE_TEXT.get(status.get("stage", ""), "Processing on server…")
+    extras = []
+    if status.get("detail"):
+        extras.append(status["detail"])
+    if status.get("progress") is not None:
+        extras.append(f"{int(status['progress'] * 100)}%")
+    # Servers from before progress reporting only bump updated_at on stage changes.
+    since = status.get("stage_started_at") or (status.get("updated_at") if "detail" not in status else None)
+    mins = _minutes_since(since)
+    if mins:
+        extras.append(f"{mins} min")
+    return f"{text} ({', '.join(extras)})" if extras else text
+
+
 @dataclass
 class Callbacks:
     status: Callable[[Path, str], None] = lambda d, s: None
@@ -93,8 +136,42 @@ class SessionUploader:
         """Register a freshly recorded session and start processing it (non-blocking)."""
         write_state(session_dir, stage=PENDING, tracks=[t.with_suffix(".flac").name for t in tracks],
                     wavs=[t.name for t in tracks], couples=couples, job_id=None, error=None,
-                    session_date=session_date_for(session_dir))
+                    session_date=session_date_for(session_dir), duration_s=audio_duration(tracks))
         self.start(session_dir)
+
+    def is_active(self, session_dir: Path) -> bool:
+        with self._lock:
+            return session_dir in self._active
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def can_retry(self, session_dir: Path) -> bool:
+        """True if the session isn't finished or running and its audio is still on disk."""
+        if self.is_active(session_dir):
+            return False
+        state = read_state(session_dir)
+        if not state:  # recorded before the upload queue existed
+            return not (session_dir / "notes.txt").exists() and bool(_ordered_wavs(session_dir))
+        if state.get("stage") == DONE:
+            return False
+        pairs = zip(state.get("wavs", []), state.get("tracks", []))
+        return bool(state.get("tracks")) and all(
+            (session_dir / w).exists() or (session_dir / t).exists() for w, t in pairs)
+
+    def retry(self, session_dir: Path) -> bool:
+        """Re-upload a failed or stalled session from its local audio. False if not possible."""
+        if not self.can_retry(session_dir):
+            return False
+        state = read_state(session_dir)
+        if not state:
+            self.enqueue(session_dir, _ordered_wavs(session_dir), couples=False)
+            return True
+        if state.get("stage") == FAILED:
+            # The old server job (if any) failed or is unusable; send the audio again.
+            write_state(session_dir, stage=PENDING, job_id=None, error=None)
+        return self.start(session_dir) is not None
 
     def resume_all(self, sessions_dir: Path) -> list[Path]:
         """Restart unfinished sessions after an app restart."""
@@ -127,6 +204,12 @@ class SessionUploader:
             with self._lock:
                 self._active.discard(session_dir)
 
+    def _status(self, session_dir: Path, text: str) -> None:
+        """Report progress to the UI and record it for the sessions window."""
+        if read_state(session_dir).get("status_text") != text:
+            write_state(session_dir, status_text=text)
+        self._cb.status(session_dir, text)
+
     def _with_retry(self, session_dir: Path, what: str, fn):
         delay = 2.0
         while True:
@@ -135,7 +218,7 @@ class SessionUploader:
             except Exception as exc:  # noqa: BLE001
                 if not _retryable(exc):
                     raise
-                self._cb.status(session_dir, f"Server unreachable — retrying {what} in {int(delay)}s")
+                self._status(session_dir, f"Server unreachable — retrying {what} in {int(delay)}s")
                 log.warning("%s failed (%s); retrying in %.0fs", what, type(exc).__name__, delay)
                 self._sleep(delay)
                 delay = min(delay * 2, self._max_backoff)
@@ -147,9 +230,9 @@ class SessionUploader:
                 tracks = [session_dir / n for n in state["tracks"]]
                 for wav, flac in zip(state.get("wavs", []), tracks):
                     if not flac.exists():  # lossless, ~half the upload size
-                        self._cb.status(session_dir, "Compressing audio…")
+                        self._status(session_dir, "Compressing audio…")
                         wav_to_flac(session_dir / wav, flac)
-                self._cb.status(session_dir, "Uploading audio…")
+                self._status(session_dir, "Uploading audio…")
                 job = self._with_retry(session_dir, "upload",
                                        lambda: api.submit_job(tracks, state.get("couples", False),
                                                               state.get("session_date")))
@@ -164,12 +247,12 @@ class SessionUploader:
                     break
                 if status["status"] == "error":
                     raise ServerError(409, "job_failed", status.get("error") or "Server failed to process session")
-                self._cb.status(session_dir, _STAGE_TEXT.get(status["stage"], "Processing on server…"))
+                self._status(session_dir, describe_job(status))
                 self._sleep(self._poll)
 
             result = self._with_retry(session_dir, "download", lambda: api.job_result(job_id))
             notes_path = self._save_result(session_dir, result)
-            write_state(session_dir, stage=DONE)
+            write_state(session_dir, stage=DONE, status_text=None, error=None)
             try:  # the notes now live here; don't leave a copy on the server
                 api.delete_job(job_id)
             except Exception:  # noqa: BLE001 — server-side retention purge is the backstop
@@ -179,9 +262,9 @@ class SessionUploader:
             if isinstance(exc, ServerError) and exc.error == "not_notes_server":
                 # Misconfigured server, not a bad session: stop now, but keep the
                 # stage so the next app launch retries once the server is fixed.
-                write_state(session_dir, error=str(exc))
+                write_state(session_dir, error=str(exc), status_text=None)
             else:
-                write_state(session_dir, stage=FAILED, error=str(exc))
+                write_state(session_dir, stage=FAILED, error=str(exc), status_text=None)
             self._cb.error(session_dir, str(exc))
 
     def _save_result(self, session_dir: Path, result: dict) -> Path:
