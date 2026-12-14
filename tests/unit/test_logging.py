@@ -123,3 +123,16 @@ def test_job_log_has_diagnostics_and_no_session_text(logfile, server_config, wav
     assert tag in text
     assert "rejected: 401 unauthorized" in text
     assert "Marjorie" not in text and "hz250" not in text and "hz650" not in text
+
+
+def test_speaker_logging_is_bounded_for_many_clusters(logfile):
+    from therapy_notes.server.pipeline import LOG_MAX_CLUSTERS, _log_speakers
+    from therapy_notes.server.speakers.identify import UNKNOWN_KEY, Cluster, SpeakerLabeling
+
+    clusters = [Cluster(i, UNKNOWN_KEY, 0.1, float(i), [0], 3, "insufficient_speech") for i in range(400)]
+    _log_speakers(SpeakerLabeling("ok", "", [], clusters), [UNKNOWN_KEY] * 50, "Therapist", 10)
+    lines = _read(logfile).splitlines()
+    assert len(lines) == LOG_MAX_CLUSTERS + 3
+    assert "cluster 399 " in lines[1]  # largest first
+    assert "392 smaller cluster(s)" in lines[-2] and "insufficient_speech=392" in lines[-2]
+    assert "Unknown=50" in lines[-1]

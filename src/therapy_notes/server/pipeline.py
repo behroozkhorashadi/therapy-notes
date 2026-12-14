@@ -79,19 +79,37 @@ def _dbfs_peak(x: np.ndarray) -> float:
     return 20 * float(np.log10(peak)) if peak > 0 else float("-inf")
 
 
+LOG_MAX_CLUSTERS = 8  # per-cluster lines; the rest are summarized in one line
+
+
 def _log_speakers(lab: SpeakerLabeling, keys, enrolled_name: str, n_turns: int) -> None:
-    """Speaker-ID outcome: status, each cluster's score, and how many words got a label."""
+    """Speaker-ID outcome: status, the largest clusters' scores, and words per label.
+
+    Bounded output: a bad recording can produce hundreds of clusters.
+    """
     log.info("speaker id: %s, %d speech windows, %d cluster(s)", lab.status, len(lab.windows), len(lab.clusters))
-    for c in lab.clusters:
+    by_size = sorted(lab.clusters, key=lambda c: c.speech_s, reverse=True)
+    for c in by_size[:LOG_MAX_CLUSTERS]:
         score = "n/a" if c.score is None else f"{c.score:.3f}"
         log.info("  cluster %d -> %s (%s): score %s, %.0fs speech, tracks %s",
                  c.id, c.key.label(enrolled_name), c.reason, score, c.speech_s, c.tracks)
+    rest = by_size[LOG_MAX_CLUSTERS:]
+    if rest:
+        reasons: dict[str, int] = {}
+        for c in rest:
+            reasons[c.reason] = reasons.get(c.reason, 0) + 1
+        log.info("  %d smaller cluster(s), %.0fs speech in total: %s", len(rest), sum(c.speech_s for c in rest),
+                 ", ".join(f"{r}={n}" for r, n in sorted(reasons.items(), key=lambda x: -x[1])))
     counts: dict[str, int] = {}
     for k in keys:
         label = k.label(enrolled_name)
         counts[label] = counts.get(label, 0) + 1
-    log.info("words by speaker: %s; %d turns", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none",
-             n_turns)
+    ranked = sorted(counts.items(), key=lambda x: -x[1])
+    shown = [f"{k}={v}" for k, v in ranked[:LOG_MAX_CLUSTERS]]
+    if len(ranked) > LOG_MAX_CLUSTERS:
+        others = ranked[LOG_MAX_CLUSTERS:]
+        shown.append(f"{len(others)} other labels={sum(v for _, v in others)}")
+    log.info("words by speaker: %s; %d turns", ", ".join(shown) or "none", n_turns)
 
 
 def _labeling_json(lab: SpeakerLabeling, enrolled_name: str, cfg) -> dict:
