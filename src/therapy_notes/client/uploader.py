@@ -26,6 +26,9 @@ log = logging.getLogger(__name__)
 
 STATE_FILE = "state.json"
 PENDING, SUBMITTED, DONE, FAILED = "pending_upload", "submitted", "done", "failed"
+# Waits before re-sending a session whose server job failed for a passing reason
+# (Ollama down, server restarted mid-job, job lost). After these, it's FAILED.
+AUTO_RETRY_DELAYS_S = (300, 900, 2700)
 
 
 # Transient conditions only. 501/505 etc. mean "this server can't do that" —
@@ -76,6 +79,25 @@ def audio_duration(paths: list[Path]) -> float | None:
 def _ordered_wavs(session_dir: Path) -> list[Path]:
     """Recorder tracks, therapist first (the order the server expects)."""
     return sorted(session_dir.glob("audio_*.wav"), key=lambda p: (p.stem != "audio_therapist", p.name))
+
+
+def _audio_present(session_dir: Path, state: dict) -> bool:
+    """Every track still on disk, as WAV or FLAC."""
+    pairs = zip(state.get("wavs", []), state.get("tracks", []))
+    return bool(state.get("tracks")) and all(
+        (session_dir / w).exists() or (session_dir / t).exists() for w, t in pairs)
+
+
+def _seconds_until(iso: str | None) -> float:
+    try:
+        then = datetime.fromisoformat(iso)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, then.timestamp() - datetime.now(timezone.utc).timestamp())
+
+
+def _clock(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%-I:%M %p")
 
 
 def _minutes_since(iso: str | None) -> int | None:
@@ -159,9 +181,7 @@ class SessionUploader:
             return not (session_dir / "notes.txt").exists() and bool(_ordered_wavs(session_dir))
         if state.get("stage") == DONE:
             return False
-        pairs = zip(state.get("wavs", []), state.get("tracks", []))
-        return bool(state.get("tracks")) and all(
-            (session_dir / w).exists() or (session_dir / t).exists() for w, t in pairs)
+        return _audio_present(session_dir, state)
 
     def retry(self, session_dir: Path) -> bool:
         """Re-upload a failed or stalled session from its local audio. False if not possible."""
@@ -172,6 +192,7 @@ class SessionUploader:
             self.enqueue(session_dir, _ordered_wavs(session_dir), couples=False)
             return True
         log.info("%s retry requested (was %s)", session_dir.name, state.get("stage"))
+        write_state(session_dir, retry_after=None, auto_retries=0)  # the user wants it now
         if state.get("stage") == FAILED:
             # The old server job (if any) failed or is unusable; send the audio again.
             write_state(session_dir, stage=PENDING, job_id=None, error=None)
@@ -204,7 +225,8 @@ class SessionUploader:
     def _run(self, session_dir: Path) -> None:
         api = self._api_factory()
         try:
-            self.process(session_dir, api)
+            while self.process(session_dir, api):  # True: scheduled an automatic retry
+                pass
         finally:
             api.close()
             with self._lock:
@@ -230,11 +252,17 @@ class SessionUploader:
                 self._sleep(delay)
                 delay = min(delay * 2, self._max_backoff)
 
-    def process(self, session_dir: Path, api: ServerAPI) -> None:
+    def process(self, session_dir: Path, api: ServerAPI) -> bool:
+        """Take the session as far as it can go. True if it should run again (auto-retry)."""
         state = read_state(session_dir)
         name = session_dir.name
         started = time.monotonic()
         try:
+            wait = _seconds_until(state.get("retry_after"))
+            if wait > 0 and state.get("stage") == PENDING:
+                self._status(session_dir, f"Retrying at {_clock(state['retry_after'])} "
+                                          f"({state.get('auto_retries', 1)} of {len(AUTO_RETRY_DELAYS_S)})")
+                self._sleep(wait)
             if state.get("stage") == PENDING:
                 tracks = [session_dir / n for n in state["tracks"]]
                 for wav, flac in zip(state.get("wavs", []), tracks):
@@ -266,7 +294,7 @@ class SessionUploader:
                          total_mb / max(elapsed, 0.001), job["job_id"][:8])
 
             if state.get("stage") != SUBMITTED:
-                return
+                return False
             job_id = state["job_id"]
             last_stage = None
             while True:
@@ -277,13 +305,14 @@ class SessionUploader:
                 if status["status"] == "done":
                     break
                 if status["status"] == "error":
-                    raise ServerError(409, "job_failed", status.get("error") or "Server failed to process session")
+                    raise ServerError(409, "job_failed", status.get("error") or "Server failed to process session",
+                                      {"retryable": bool(status.get("retryable"))})
                 self._status(session_dir, describe_job(status))
                 self._sleep(self._poll)
 
             result = self._with_retry(session_dir, "download", lambda: api.job_result(job_id))
             notes_path = self._save_result(session_dir, result)
-            write_state(session_dir, stage=DONE, status_text=None, error=None)
+            write_state(session_dir, stage=DONE, status_text=None, error=None, retry_after=None)
             try:  # the notes now live here; don't leave a copy on the server
                 api.delete_job(job_id)
             except Exception:  # noqa: BLE001 — server-side retention purge is the backstop
@@ -292,19 +321,47 @@ class SessionUploader:
             log.info("%s done: notes ready after %.0fs in this run (%d review flag(s))", name,
                      time.monotonic() - started, len(review.get("flags") or []))
             self._cb.done(session_dir, result.get("notes") or "", notes_path)
+            return False
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, ServerError):
                 # The message can quote session content (it may be the server's job error): code only.
                 log.warning("%s failed: HTTP %d %s", name, exc.status, exc.error)
             else:
                 log_failure(log, f"{name} failed", exc)
+            if self._schedule_auto_retry(session_dir, exc):
+                return True
             if isinstance(exc, ServerError) and exc.error == "not_notes_server":
                 # Misconfigured server, not a bad session: stop now, but keep the
                 # stage so the next app launch retries once the server is fixed.
                 write_state(session_dir, error=str(exc), status_text=None)
             else:
-                write_state(session_dir, stage=FAILED, error=str(exc), status_text=None)
+                write_state(session_dir, stage=FAILED, error=str(exc), status_text=None, retry_after=None)
             self._cb.error(session_dir, str(exc))
+            return False
+
+    def _schedule_auto_retry(self, session_dir: Path, exc: Exception) -> bool:
+        """Re-send later if the server failed for a passing reason. True if scheduled."""
+        if not isinstance(exc, ServerError):
+            return False
+        if exc.error == "job_failed" and exc.details.get("retryable"):
+            reason = "server error"
+        elif exc.error == "not_found":
+            reason = "server lost the job"  # e.g. its data was reset; we still have the audio
+        else:
+            return False
+        state = read_state(session_dir)
+        done = state.get("auto_retries", 0)
+        if done >= len(AUTO_RETRY_DELAYS_S) or not _audio_present(session_dir, state):
+            return False
+        delay = AUTO_RETRY_DELAYS_S[done]
+        retry_after = datetime.now(timezone.utc).timestamp() + delay
+        retry_iso = datetime.fromtimestamp(retry_after, timezone.utc).isoformat()
+        write_state(session_dir, stage=PENDING, job_id=None, error=None, auto_retries=done + 1,
+                    retry_after=retry_iso)
+        log.warning("%s: %s; re-sending in %d min (auto-retry %d of %d)", session_dir.name, reason,
+                    delay // 60, done + 1, len(AUTO_RETRY_DELAYS_S))
+        self._status(session_dir, f"{reason.capitalize()} · retrying at {_clock(retry_iso)}")
+        return True
 
     def _save_result(self, session_dir: Path, result: dict) -> Path:
         notes_path = session_dir / "notes.txt"

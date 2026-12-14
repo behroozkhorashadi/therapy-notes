@@ -54,9 +54,14 @@ class _QuietAccessFilter(logging.Filter):
 _NOISY = ("httpx", "httpcore", "urllib3", "huggingface_hub", "speechbrain", "filelock", "multipart")
 
 
-def setup(log_file: Path | None, *, level: str = "INFO", max_mb: int = 5, backups: int = 5) -> None:
-    """Console + rotating file. Disk use is capped at max_mb × (backups + 1)."""
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+def setup(log_file: Path | None, *, level: str = "INFO", max_mb: int = 5, backups: int = 5,
+          console: bool = True) -> None:
+    """Console + rotating file. Disk use is capped at max_mb × (backups + 1).
+
+    console=False under a service manager, whose captured stdout would
+    otherwise grow without the file's size cap.
+    """
+    handlers: list[logging.Handler] = [logging.StreamHandler()] if console or log_file is None else []
     if log_file is not None:
         log_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         handlers.append(logging.handlers.RotatingFileHandler(

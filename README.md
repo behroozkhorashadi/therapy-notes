@@ -24,6 +24,17 @@ ollama pull llama3.1:8b
 uv run therapy-notes-server
 ```
 
+To keep it running without a terminal, install it as a service instead of
+the last command. It starts at login, restarts if it crashes, and lets the
+stall watchdog restart it (see [Self-healing](#self-healing)):
+
+```bash
+tools/server-service.sh install     # also: status, restart (after git pull), logs, uninstall
+```
+
+Turn on automatic login on the server Mac so the service also comes back after
+a reboot.
+
 After `--download-models`, the server runs with `HF_HUB_OFFLINE=1` and makes
 no outbound requests. Keep the machine awake (`sudo pmset -c sleep 0`) and keep
 FileVault on: `server_data/` holds voice profiles and transcripts.
@@ -63,6 +74,23 @@ safe. Status polls and health checks that succeed are not logged.
 ```bash
 tail -f server_data/server.log
 ```
+
+Clients send their own diagnostic logs (same rules: no session content) every
+minute, sooner after a warning. They are kept in `server_data/client.log` with
+the same size limits; their warnings and errors also appear in `server.log`.
+
+### Self-healing
+
+| Problem | What happens |
+|---|---|
+| Server unreachable, wrong address, network drop | Client keeps the audio and retries the upload with backoff; an unreachable or misconfigured server shows in the app's status line |
+| Job makes no progress for `JOB_STALL_MINUTES` (25) | As a service: the server exits, launchd restarts it and the job runs again. Run by hand: the job fails as retryable and health reports the stall |
+| Server crashes or restarts mid-job | Interrupted jobs are re-queued on start; one interrupted `JOB_MAX_ATTEMPTS` (2) times is failed, so it can't crash the server in a loop |
+| Ollama down or timing out, out of memory | Job fails as *retryable*; the client re-sends it after 5, 15 and 45 minutes |
+| Server lost the job (data reset) | Client re-uploads from its local audio |
+| Permanent failure (e.g. transcript too long for the context) | Not retried; the Sessions window shows it with a Retry button |
+| Silent client track (call audio not routed) | App switches sound output to the capture device per session and warns while recording; server skips silent tracks |
+| Unexpected error in the app | Logged (type and stack), and the app keeps running |
 
 ## Client setup (therapist's machine)
 

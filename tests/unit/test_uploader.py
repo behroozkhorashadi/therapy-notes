@@ -289,3 +289,104 @@ def test_upload_reports_byte_progress_through_httpx(tmp_path):
     assert api.submit_job([a, b], couples=False, on_progress=seen.append) == {"job_id": "j"}
     assert seen == sorted(seen) and seen[-1] == 1.0 and len(seen) > 4
     assert "content-length" in seen_headers  # sized upload, not chunked
+
+
+class FlakyServerAPI(FakeAPI):
+    """Job fails on the server `fail_jobs` times (as `error`), then succeeds."""
+
+    def __init__(self, fail_jobs=1, retryable=True, lose_job=False):
+        super().__init__()
+        self.fail_jobs, self.retryable, self.lose_job = fail_jobs, retryable, lose_job
+        self.jobs = 0
+
+    def submit_job(self, tracks, couples, session_date=None, on_progress=None):
+        self.jobs += 1
+        return super().submit_job(tracks, couples, session_date, on_progress) | {"job_id": f"job{self.jobs}"}
+
+    def job_status(self, job_id):
+        if self.jobs <= self.fail_jobs:
+            if self.lose_job:
+                raise ServerError(404, "not_found", "No such job")
+            return {"status": "error", "stage": "error", "error": "ConnectError: SECRET", "retryable": self.retryable}
+        return {"status": "done", "stage": "done"}
+
+
+def _auto_uploader(api, events, sleeps):
+    return SessionUploader(
+        lambda: api,
+        Callbacks(status=lambda d, s: events.append(("status", s)),
+                  done=lambda d, n, p: events.append(("done", n)),
+                  error=lambda d, m: events.append(("error", m))),
+        poll_interval=0, sleep=sleeps.append,
+    )
+
+
+def test_temporary_server_failure_is_retried_automatically(tmp_path):
+    from therapy_notes.client.uploader import AUTO_RETRY_DELAYS_S
+
+    d, wavs = _session(tmp_path)
+    api, events, sleeps = FlakyServerAPI(fail_jobs=1), [], []
+    up = _auto_uploader(api, events, sleeps)
+    up.enqueue(d, wavs, couples=False)
+    _wait_stage(d, DONE)
+    assert api.jobs == 2                                   # re-uploaded once
+    assert any(abs(s - AUTO_RETRY_DELAYS_S[0]) < 5 for s in sleeps)  # waited ~5 min first
+    assert not any(e[0] == "error" for e in events)        # the user never saw a failure
+    assert any("retrying at" in e[1] for e in events if e[0] == "status")
+    assert read_state(d)["auto_retries"] == 1
+
+
+def test_permanent_server_failure_is_not_retried(tmp_path):
+    d, wavs = _session(tmp_path)
+    api, events, sleeps = FlakyServerAPI(fail_jobs=1, retryable=False), [], []
+    _auto_uploader(api, events, sleeps).enqueue(d, wavs, couples=False)
+    _wait_stage(d, FAILED)
+    assert api.jobs == 1 and events[-1][0] == "error"
+
+
+def test_auto_retry_gives_up_after_three(tmp_path):
+    d, wavs = _session(tmp_path)
+    api, events, sleeps = FlakyServerAPI(fail_jobs=99), [], []
+    _auto_uploader(api, events, sleeps).enqueue(d, wavs, couples=False)
+    _wait_stage(d, FAILED)
+    assert api.jobs == 4 and read_state(d)["auto_retries"] == 3
+
+
+def test_lost_server_job_is_reuploaded(tmp_path):
+    d, wavs = _session(tmp_path)
+    api, events, sleeps = FlakyServerAPI(fail_jobs=1, lose_job=True), [], []
+    _auto_uploader(api, events, sleeps).enqueue(d, wavs, couples=False)
+    _wait_stage(d, DONE)
+    assert api.jobs == 2
+
+
+def test_scheduled_retry_survives_app_restart(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    d, wavs = _session(tmp_path)
+    for w in wavs:
+        w.with_suffix(".flac").write_bytes(b"x")
+    later = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    write_state(d, stage=PENDING, tracks=[w.with_suffix(".flac").name for w in wavs], wavs=[w.name for w in wavs],
+                couples=False, job_id=None, retry_after=later, auto_retries=1)
+    api, events, sleeps = FakeAPI(), [], []
+    up = _auto_uploader(api, events, sleeps)
+    assert up.resume_all(tmp_path) == [d]
+    _wait_stage(d, DONE)
+    assert 590 < sleeps[0] <= 600                      # waited out the remaining time first
+    assert any("Retrying at" in e[1] for e in events if e[0] == "status")
+
+
+def test_manual_retry_skips_the_wait(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    d, wavs = _session(tmp_path)
+    later = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    write_state(d, stage=FAILED, tracks=["audio_therapist.flac"], wavs=["audio_therapist.wav"],
+                retry_after=later, auto_retries=2)
+    api, events, sleeps = FakeAPI(), [], []
+    up = _auto_uploader(api, events, sleeps)
+    assert up.retry(d)
+    _wait_stage(d, DONE)
+    assert not any(s > 60 for s in sleeps)
+    assert read_state(d)["auto_retries"] == 0

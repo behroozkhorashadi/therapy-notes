@@ -118,6 +118,16 @@ class ServerConfig:
     keep_job_audio: bool = field(default_factory=lambda: _b("KEEP_JOB_AUDIO"))
     result_retention_days: int = field(default_factory=lambda: _i("RESULT_RETENTION_DAYS", 14))
 
+    # ── Self-healing ──────────────────────────────────────────────────────────
+    # Set by the launchd service (tools/server-service.sh): something restarts
+    # the server if it exits, so the watchdog may exit to clear a hung job.
+    supervised: bool = field(default_factory=lambda: _b("THERAPY_NOTES_SUPERVISED"))
+    # A running job whose progress hasn't moved this long is stalled. Must be
+    # longer than the slowest silent stage (one LLM call: OLLAMA_TIMEOUT_S).
+    job_stall_minutes: int = field(default_factory=lambda: _i("JOB_STALL_MINUTES", 25))
+    # A job interrupted this many times (crash, restart, stall) is failed, not re-queued.
+    job_max_attempts: int = field(default_factory=lambda: _i("JOB_MAX_ATTEMPTS", 2))
+
     # ── Logging (to <data_dir>/server.log) ───────────────────────────────────
     # Disk use is capped at LOG_MAX_MB × (LOG_BACKUPS + 1); defaults: 30 MB.
     log_level: str = field(default_factory=lambda: _s("LOG_LEVEL", "INFO").upper())
@@ -140,6 +150,11 @@ class ServerConfig:
             errors.append("OLLAMA_NUM_CTX must be at least 4096 (a 55-minute session needs ~17k with the note)")
         if self.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
             errors.append(f"LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {self.log_level!r}")
+        if self.job_stall_minutes * 60 <= self.ollama_timeout_s:
+            errors.append(f"JOB_STALL_MINUTES ({self.job_stall_minutes}) must be longer than "
+                          f"OLLAMA_TIMEOUT_S ({self.ollama_timeout_s:.0f}s), or slow notes look stalled")
+        if self.job_max_attempts < 1:
+            errors.append("JOB_MAX_ATTEMPTS must be at least 1")
         if self.log_max_mb < 1 or self.log_backups < 1:
             errors.append("LOG_MAX_MB and LOG_BACKUPS must be at least 1")
         for p in (self.template_file, self.couples_template_file):

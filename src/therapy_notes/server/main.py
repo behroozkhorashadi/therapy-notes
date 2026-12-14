@@ -19,7 +19,7 @@ def setup_logging(cfg: ServerConfig) -> None:
     from . import logutil
 
     logutil.setup(cfg.data_dir / "server.log", level=cfg.log_level,
-                  max_mb=cfg.log_max_mb, backups=cfg.log_backups)
+                  max_mb=cfg.log_max_mb, backups=cfg.log_backups, console=not cfg.supervised)
 
 
 def log_startup(cfg: ServerConfig, services) -> None:
@@ -29,6 +29,8 @@ def log_startup(cfg: ServerConfig, services) -> None:
              cfg.ollama_max_output_tokens, cfg.review_notes, cfg.review_evidence_check)
     log.info("users=%s keep_job_audio=%s result_retention_days=%d max_upload_mb=%d",
              sorted(set(cfg.tokens.values())), cfg.keep_job_audio, cfg.result_retention_days, cfg.max_upload_mb)
+    log.info("supervised=%s job_stall_minutes=%d job_max_attempts=%d", cfg.supervised, cfg.job_stall_minutes,
+             cfg.job_max_attempts)
     llm = services.notes.health()
     if not llm.get("reachable"):
         log.warning("Ollama is not reachable at %s (%s); notes will fail until it is running",

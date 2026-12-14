@@ -520,3 +520,141 @@ def test_client_logging_reaches_server_end_to_end(client, tmp_path, monkeypatch)
     text = (client.services.config.data_dir / "client.log").read_text()
     assert "therapy_notes.client.uploader: 2026-12-14_09-00-00 uploaded in 41s" in text
     assert "uploaded in 41s" in (tmp_path / "logs" / "client.log").read_text()  # local copy too
+
+
+# ── Self-healing ──────────────────────────────────────────────────────────────
+
+
+def _backdate(jobs, job_id, minutes):
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+    jobs._db.execute("UPDATE jobs SET updated_at=? WHERE id=?", (old, job_id))
+    jobs._db.commit()
+
+
+def _running_job(jobs):
+    job = jobs.create("therapist", False, ["a.flac"])
+    jobs.enqueue(job.id)
+    return jobs.claim_next(timeout=0)
+
+
+def test_ollama_outage_fails_job_as_retryable(server_config, wav):
+    import httpx
+
+    class DownNotes(FakeNotes):
+        def generate(self, *a, **k):
+            raise httpx.ConnectError("connection refused")
+
+    services = make_services(server_config, notes=DownNotes())
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs)) as c:
+        _enroll(c, wav)
+        job = _submit(c, [wav("s.wav", conversation(SESSION))])
+        _wait(c, job)
+        s = c.get(f"/v1/jobs/{job}", headers=AUTH_A).json()
+    assert s["status"] == "error" and s["retryable"] is True and s["attempts"] == 1
+    jobs.close()
+
+
+def test_permanent_failure_is_not_retryable(server_config, wav):
+    from therapy_notes.server.notes import ContextOverflowError
+
+    class TooLong(FakeNotes):
+        def generate(self, *a, **k):
+            raise ContextOverflowError("needs 40k tokens")
+
+    services = make_services(server_config, notes=TooLong())
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs)) as c:
+        _enroll(c, wav)
+        job = _submit(c, [wav("s.wav", conversation(SESSION))])
+        _wait(c, job)
+        assert c.get(f"/v1/jobs/{job}", headers=AUTH_A).json()["retryable"] is False
+    jobs.close()
+
+
+def test_job_that_keeps_crashing_the_server_is_failed_not_requeued(server_config):
+    jobs = JobStore(server_config.data_dir)
+    job = _running_job(jobs)          # attempt 1 ... server dies
+    assert jobs.recover(max_attempts=2) == 1
+    assert jobs.claim_next(timeout=0).attempts == 2   # attempt 2 ... dies again
+    assert jobs.recover(max_attempts=2) == 0
+    s = jobs.get(job.id).public()
+    assert s["status"] == "error" and s["error"].startswith("InterruptedJob") and not s["retryable"]
+    jobs.close()
+
+
+def test_watchdog_ignores_progressing_job(server_config):
+    from therapy_notes.server.worker import Worker
+
+    jobs = JobStore(server_config.data_dir)
+    job = _running_job(jobs)
+    exits = []
+    w = Worker(make_services(server_config), jobs, exit_fn=exits.append)
+    w._current = job.id
+    _backdate(jobs, job.id, server_config.job_stall_minutes - 1)
+    assert not w.check_stall() and exits == []
+    jobs.close()
+
+
+def test_supervised_watchdog_restarts_server_and_job_is_retried(server_config):
+    from therapy_notes.server.worker import STALL_EXIT_CODE, Worker
+
+    server_config.supervised = True
+    jobs = JobStore(server_config.data_dir)
+    job = _running_job(jobs)
+    exits = []
+    w = Worker(make_services(server_config), jobs, exit_fn=exits.append)
+    w._current = job.id
+    _backdate(jobs, job.id, server_config.job_stall_minutes + 1)
+    assert w.check_stall()
+    assert exits == [STALL_EXIT_CODE]
+    assert jobs.get(job.id).status == "running"        # left for recover() after the restart
+    assert jobs.recover(max_attempts=server_config.job_max_attempts) == 1
+    jobs.close()
+
+
+def test_supervised_watchdog_gives_up_after_max_attempts(server_config):
+    from therapy_notes.server.worker import Worker
+
+    server_config.supervised = True
+    jobs = JobStore(server_config.data_dir)
+    job = _running_job(jobs)
+    jobs.recover(max_attempts=5)
+    job = jobs.claim_next(timeout=0)                    # attempt 2 of 2
+    exits = []
+    w = Worker(make_services(server_config), jobs, exit_fn=exits.append)
+    w._current = job.id
+    _backdate(jobs, job.id, server_config.job_stall_minutes + 1)
+    assert w.check_stall() and exits
+    s = jobs.get(job.id).public()
+    assert s["status"] == "error" and s["error"].startswith("StalledJob") and not s["retryable"]
+    jobs.close()
+
+
+def test_unsupervised_watchdog_fails_job_and_reports_stall(server_config, wav):
+    server_config.supervised = False
+    services = make_services(server_config)
+    jobs = JobStore(server_config.data_dir)
+    with TestClient(create_app(services, jobs, run_worker=False)) as c:
+        w = c.app.state.worker
+        exits = []
+        w._exit = exits.append
+        job = _running_job(jobs)
+        w._current = job.id
+        _backdate(jobs, job.id, server_config.job_stall_minutes + 1)
+        assert w.check_stall() and exits == []
+        s = c.get(f"/v1/jobs/{job.id}", headers=AUTH_A).json()
+        assert s["status"] == "error" and s["retryable"] is True
+        health = c.get("/v1/health", headers=AUTH_A).json()["worker"]
+        assert health["stalled"] and health["stall"]["stage"] == "starting"
+        # The stuck call returning later (here: failing on the missing audio) mustn't overwrite it.
+        w.run_job(jobs.get(job.id))
+        assert jobs.get(job.id).error.startswith("StalledJob")
+    jobs.close()
+
+
+def test_config_rejects_stall_shorter_than_llm_timeout(server_config):
+    server_config.job_stall_minutes = 10   # < OLLAMA_TIMEOUT_S (900 s)
+    assert any("JOB_STALL_MINUTES" in e for e in server_config.validate())

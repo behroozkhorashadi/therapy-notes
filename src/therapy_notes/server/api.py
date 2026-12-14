@@ -75,7 +75,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        requeued = jobs.recover()
+        requeued = jobs.recover(max_attempts=cfg.job_max_attempts)
         if requeued:
             log.info("re-queued %d interrupted jobs", requeued)
         if run_worker:
@@ -135,6 +135,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
             "speaker_model": services.embedder.model_id,
             "llm": {"model": services.notes.model, **services.notes.health()},
             "queue_length": jobs.queue_length(),
+            "worker": worker.health(),
             "profile": prof,
         }
 

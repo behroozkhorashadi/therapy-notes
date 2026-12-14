@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import sqlite3
 import threading
@@ -9,6 +10,8 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 QUEUED, RUNNING, DONE, ERROR = "queued", "running", "done", "error"
 
@@ -32,6 +35,8 @@ class Job:
     detail: str | None = None             # e.g. "track 1 of 2"
     progress: float | None = None         # 0–1 within the current stage, when known
     stage_started_at: str | None = None
+    attempts: int = 0                     # times a worker has started this job
+    retryable: bool = False               # failed for a passing reason (e.g. Ollama down)
 
     def public(self) -> dict:
         return {
@@ -46,6 +51,8 @@ class Job:
             "detail": self.detail,
             "progress": self.progress,
             "stage_started_at": self.stage_started_at,
+            "attempts": self.attempts,
+            "retryable": self.retryable,
         }
 
 
@@ -65,7 +72,8 @@ class JobStore:
         self._db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
         cols = {r[1] for r in self._db.execute("PRAGMA table_info(jobs)")}
         for col, typ in (("session_date", "TEXT"), ("detail", "TEXT"),  # added after the first release
-                         ("progress", "REAL"), ("stage_started_at", "TEXT")):
+                         ("progress", "REAL"), ("stage_started_at", "TEXT"),
+                         ("attempts", "INTEGER NOT NULL DEFAULT 0"), ("retryable", "INTEGER NOT NULL DEFAULT 0")):
             if col not in cols:
                 self._db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
         self._db.commit()
@@ -102,10 +110,10 @@ class JobStore:
         if row is None:
             return None
         return Job(row[0], row[1], row[2], row[3], row[4], bool(row[5]), json.loads(row[6]), row[8], row[9],
-                   row[10], row[11], row[12], row[13])
+                   row[10], row[11], row[12], row[13], row[14] or 0, bool(row[15]))
 
     _COLS = ("id,user_id,status,stage,error,couples,tracks,result,created_at,updated_at,session_date,"
-             "detail,progress,stage_started_at")
+             "detail,progress,stage_started_at,attempts,retryable")
     # Entering a new stage clears the previous stage's progress.
     _NEW_STAGE = "updated_at=?, stage_started_at=?, detail=NULL, progress=NULL"
 
@@ -138,12 +146,13 @@ class JobStore:
                 ).fetchone()
                 if row:
                     self._db.execute(
-                        f"UPDATE jobs SET status=?, stage=?, {self._NEW_STAGE} WHERE id=?",
+                        f"UPDATE jobs SET status=?, stage=?, attempts=attempts+1, {self._NEW_STAGE} WHERE id=?",
                         (RUNNING, "starting", *self._stamp(), row[0]),
                     )
                     self._db.commit()
                     job = self._row(row)
                     job.status = RUNNING
+                    job.attempts += 1
                     return job
                 if not self._cv.wait(timeout):
                     return None
@@ -169,11 +178,11 @@ class JobStore:
             )
             self._db.commit()
 
-    def fail(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, retryable: bool = False) -> None:
         with self._lock:
             self._db.execute(
-                f"UPDATE jobs SET status=?, stage=?, error=?, {self._NEW_STAGE} WHERE id=?",
-                (ERROR, ERROR, error, *self._stamp(), job_id),
+                f"UPDATE jobs SET status=?, stage=?, error=?, retryable=?, {self._NEW_STAGE} WHERE id=?",
+                (ERROR, ERROR, error, int(retryable), *self._stamp(), job_id),
             )
             self._db.commit()
 
@@ -183,9 +192,22 @@ class JobStore:
             self._db.commit()
         shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
 
-    def recover(self) -> int:
-        """On startup: re-queue interrupted jobs, drop half-uploaded ones."""
+    def recover(self, max_attempts: int = 2) -> int:
+        """On startup: re-queue interrupted jobs, drop half-uploaded ones.
+
+        A job that was already interrupted max_attempts times (it keeps crashing
+        or hanging the server) is failed instead, so it can't take the server
+        down in a loop.
+        """
         with self._cv:
+            exhausted = self._db.execute(
+                f"UPDATE jobs SET status=?, stage=?, error=?, retryable=0, {self._NEW_STAGE} "
+                "WHERE status=? AND attempts>=?",
+                (ERROR, ERROR, f"InterruptedJob: processing was interrupted {max_attempts} times "
+                 "(server crash, restart or stall); not retrying", *self._stamp(), RUNNING, max_attempts),
+            ).rowcount
+            if exhausted:
+                log.error("failed %d job(s) interrupted %d times", exhausted, max_attempts)
             n = self._db.execute(
                 f"UPDATE jobs SET status=?, stage=?, {self._NEW_STAGE} WHERE status=?",
                 (QUEUED, QUEUED, *self._stamp(), RUNNING),

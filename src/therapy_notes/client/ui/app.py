@@ -4,6 +4,7 @@ import logging
 import re
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (
 from ..audio.recorder import AudioRecorder
 from ..audio.system_output import SessionOutput
 from ...common.logsafe import log_failure
+from .. import health
 from ..config import config
 from ..server_api import ServerAPI
 from ..uploader import Callbacks, SessionUploader
@@ -38,6 +40,7 @@ WIDTH = 420
 MAX_ACTIVITY_LINES = 2   # in-progress sessions shown before "+N more"
 OUTPUT_CHECK_EVERY_S = 5        # how often to confirm sound still goes to the capture device
 SILENT_CLIENT_WARN_AFTER_S = 60  # pure digital silence this long into a session = not routed
+HEALTH_CHECK_EVERY_MS = 5 * 60 * 1000
 
 _BTN_START = """
     QPushButton {
@@ -76,6 +79,7 @@ class _Signals(QObject):
     status = pyqtSignal(str, str)     # session dir, status text
     finished = pyqtSignal(str, str)   # notes text, notes file path
     error = pyqtSignal(str, str)      # session dir, message
+    health = pyqtSignal(str, str)     # level, text (see client/health.py)
 
 
 class TherapyNotesApp(QWidget):
@@ -99,11 +103,14 @@ class TherapyNotesApp(QWidget):
                         if config.audio_loopback_device else None)
         self._output_warning = ""   # sound is not going to the capture device
         self._silence_warning = ""  # the client track is recording nothing
+        self._health: tuple[str, str] = (health.OK, "")
+        self._health_running = False
 
         self._signals = _Signals()
         self._signals.status.connect(self._on_status)
         self._signals.finished.connect(self._on_done)
         self._signals.error.connect(self._on_error)
+        self._signals.health.connect(self._on_health)
         self._uploader = SessionUploader(
             lambda: ServerAPI(config.server_url, config.server_token),
             Callbacks(
@@ -123,6 +130,14 @@ class TherapyNotesApp(QWidget):
         self._activity_timer.setInterval(1000)
         self._activity_timer.timeout.connect(self._render_activity)
         self._activity_timer.start()
+
+        # Catch server problems before a session needs the server, not after.
+        self._health_timer = QTimer()
+        self._health_timer.setInterval(HEALTH_CHECK_EVERY_MS)
+        self._health_timer.timeout.connect(self._check_health)
+        self._health_timer.start()
+        if not config.validate():
+            QTimer.singleShot(1500, self._check_health)
 
         log.info("config: server=%s mic=%r loopback=%r output=%r auto_switch=%s duration=%dmin keep_audio=%s",
                  config.server_url or "(unset)", config.audio_primary_device, config.audio_loopback_device,
@@ -195,6 +210,7 @@ class TherapyNotesApp(QWidget):
         self._activity_lbl = QLabel()
         self._activity_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._activity_lbl.setTextFormat(Qt.TextFormat.RichText)
+        self._activity_lbl.setWordWrap(True)
         self._activity_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self._activity_lbl)
 
@@ -356,6 +372,31 @@ class TherapyNotesApp(QWidget):
             self._warning_lbl.setVisible(bool(text))
             self.setFixedHeight(self.sizeHint().height())
 
+    # ── Server health ─────────────────────────────────────────────────────────
+
+    def _check_health(self) -> None:
+        if self._health_running or config.validate():
+            return
+        self._health_running = True
+
+        def work() -> None:
+            try:
+                level, text = health.check(lambda: ServerAPI(config.server_url, config.server_token, timeout=10.0))
+            finally:
+                self._health_running = False
+            self._signals.health.emit(level, text)
+
+        threading.Thread(target=work, name="health-check", daemon=True).start()
+
+    def _on_health(self, level: str, text: str) -> None:
+        if (level, text) != self._health:
+            if level == health.OK:
+                log.info("server health: ok%s", f" (was: {self._health[1]})" if self._health[1] else "")
+            else:
+                log.log(logging.INFO if level == health.INFO else logging.WARNING, "server health: %s", text)
+        self._health = (level, text)
+        self._render_activity()
+
     # ── Background processing (main thread) ───────────────────────────────────
 
     def _on_status(self, session_dir: str, text: str) -> None:
@@ -378,6 +419,10 @@ class TherapyNotesApp(QWidget):
         # Drop sessions whose worker has finished (done/error signals clear the rest).
         self._activity = {d: t for d, t in self._activity.items() if self._uploader.is_active(Path(d))}
         lines = []
+        level, text = self._health
+        if text:
+            color = "gray" if level == health.INFO else "#c0392b"
+            lines.append(f"<span style='color:{color}'>{'⚠  ' if level != health.INFO else ''}{_esc(text)}</span>")
         active = sorted(self._activity.items())
         for d, text in active[:MAX_ACTIVITY_LINES]:
             lines.append(f"<span style='color:gray'>{_esc(self._session_label(d))} · {_esc(text)}</span>")
