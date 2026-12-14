@@ -388,6 +388,31 @@ def test_pipeline_reports_per_track_progress(server_config, wav):
                     ("track 2 of 2", 0.5), ("track 2 of 2", 0.75)]
 
 
+def test_silent_track_is_not_transcribed(server_config, wav):
+    """A dead input (digital silence) skips ASR: slow on Whisper and prone to invented text."""
+    from therapy_notes.server.pipeline import process_audio
+
+    services = make_services(server_config)
+    inner, called = services.asr, []
+
+    class RecordingASR:
+        name = inner.name
+
+        def transcribe(self, audio, track=0, on_progress=None):
+            called.append(track)
+            return inner.transcribe(audio, track)
+
+        def unload(self):
+            inner.unload()
+
+    services.asr = RecordingASR()
+    talk = conversation(SESSION)
+    tracks = [wav("a.wav", talk), wav("b.wav", np.zeros_like(talk)), wav("c.wav", silence(len(talk) / 16000))]
+    res = process_audio(services, user_id="therapist", track_paths=tracks, couples=False, generate_notes=False)
+    assert called == [0, 2]  # a quiet-but-live input (noise floor) is still transcribed
+    assert res["turns"] and all(t["track"] == 0 for t in res["turns"])
+
+
 def test_job_status_exposes_progress_and_new_stage_clears_it(server_config):
     jobs = JobStore(server_config.data_dir)
     job = jobs.create("therapist", False, ["a.flac"])

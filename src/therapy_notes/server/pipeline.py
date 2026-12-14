@@ -63,14 +63,20 @@ def resolve_profile(services: Services, user_id: str) -> tuple[VoiceProfile | No
     return profile, ID_OK, ""
 
 
-def _dbfs(x: np.ndarray) -> str:
+# A track this quiet has no speech to transcribe (real speech peaks well above
+# -40 dBFS). Whisper on silence is slow (it retries every 30 s window) and can
+# invent phrases, so such tracks skip ASR. Speaker ID still sees them (no speech).
+SILENT_TRACK_PEAK_DBFS = -60.0
+
+
+def _dbfs(x: np.ndarray) -> float:
     rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if len(x) else 0.0
-    return f"{20 * np.log10(rms):.0f}" if rms > 0 else "-inf"
+    return 20 * float(np.log10(rms)) if rms > 0 else float("-inf")
 
 
-def _dbfs_peak(x: np.ndarray) -> str:
+def _dbfs_peak(x: np.ndarray) -> float:
     peak = float(np.max(np.abs(x))) if len(x) else 0.0
-    return f"{20 * np.log10(peak):.0f}" if peak > 0 else "-inf"
+    return 20 * float(np.log10(peak)) if peak > 0 else float("-inf")
 
 
 def _log_speakers(lab: SpeakerLabeling, keys, enrolled_name: str, n_turns: int) -> None:
@@ -128,7 +134,7 @@ def process_audio(
     log.info("speaker profile: %s", id_status)
     tracks: list[np.ndarray] = [load_audio(p) for p in track_paths]
     for i, audio in enumerate(tracks):
-        log.info("track %d: %.1f min, level %s dBFS (peak %s dBFS)", i, len(audio) / SAMPLE_RATE / 60,
+        log.info("track %d: %.1f min, level %.0f dBFS (peak %.0f dBFS)", i, len(audio) / SAMPLE_RATE / 60,
                  _dbfs(audio), _dbfs_peak(audio))
 
     on_stage("transcribing")
@@ -137,6 +143,10 @@ def process_audio(
     for i, audio in enumerate(tracks):
         detail = f"track {i + 1} of {n}" if n > 1 else None
         on_progress(detail, i / n)
+        if _dbfs_peak(audio) < SILENT_TRACK_PEAK_DBFS:
+            log.warning("track %d: silent (peak %.0f dBFS), skipping transcription; check the "
+                        "recording input for this track", i, _dbfs_peak(audio))
+            continue
         t0 = time.monotonic()
         track_words = services.asr.transcribe(
             audio, track=i,
