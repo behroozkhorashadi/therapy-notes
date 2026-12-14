@@ -49,6 +49,21 @@ clear error instead of being cut short; the client keeps the audio. A larger
 context or a larger model needs more memory than 16 GB comfortably has: close
 other apps on the server or test peak memory first.
 
+### Server logs
+
+The server logs to the console and to `server_data/server.log`. The file rotates
+at `LOG_MAX_MB` (5 MB) and keeps `LOG_BACKUPS` (5) old files, so logs never use
+more than about 30 MB. Lines from a job are tagged `[job <id>]`: upload sizes,
+each track's length and audio level, words transcribed per track, speaker-ID
+scores, LLM token counts and timings, review flag counts, and on failure the
+error type with a stack trace. The log never contains transcript or note text,
+and error messages are logged only for error types whose text is known to be
+safe. Status polls and health checks that succeed are not logged.
+
+```bash
+tail -f server_data/server.log
+```
+
 ## Client setup (therapist's machine)
 
 ```bash

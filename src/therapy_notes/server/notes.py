@@ -1,13 +1,26 @@
 """Generate SOAP notes from the speaker-labeled transcript with a local Ollama model."""
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 
 import httpx
 
+from .logutil import mark_safe_message
+
+log = logging.getLogger(__name__)
+
 
 class ContextOverflowError(RuntimeError):
     """Transcript + template + output budget won't fit in the model context."""
+
+
+class OutputLimitError(RuntimeError):
+    """The model stopped at the output token limit, so the note is cut off."""
+
+
+mark_safe_message(ContextOverflowError, OutputLimitError)
 
 
 _HEADER = (
@@ -156,8 +169,9 @@ class NoteGenerator:
         template = self.template_text(couples)
         system = build_system_prompt(couples=couples, enrolled_name=enrolled_name, id_status=id_status)
         user = build_user_prompt(transcript, template)
-        if not self.fits(system + user, self._max_out):
-            needed = estimate_tokens(system + user) + self._max_out
+        needed = estimate_tokens(system + user) + self._max_out
+        log.info("note prompt: ~%d tokens incl. %d output budget (num_ctx %d)", needed, self._max_out, self._num_ctx)
+        if needed > self._num_ctx:
             raise ContextOverflowError(
                 f"Transcript needs ~{needed} tokens but OLLAMA_NUM_CTX is {self._num_ctx}. "
                 "Raise OLLAMA_NUM_CTX (and check memory) rather than truncating the session."
@@ -184,11 +198,17 @@ class NoteGenerator:
         }
         if json_schema:
             body["format"] = json_schema  # Ollama structured output
+        started = time.monotonic()
         resp = httpx.post(f"{self._url}/api/chat", json=body, timeout=self._timeout)
         resp.raise_for_status()
         data = resp.json()
+        # Structured-output calls are the many short review checks: keep at DEBUG.
+        log.log(logging.DEBUG if json_schema else logging.INFO,
+                "ollama %s: %.1fs, prompt %s tokens, output %s tokens, done_reason=%s",
+                self.model, time.monotonic() - started, data.get("prompt_eval_count"),
+                data.get("eval_count"), data.get("done_reason"))
         if data.get("done_reason") == "length":
-            raise RuntimeError("Model hit the output token limit; raise OLLAMA_MAX_OUTPUT_TOKENS.")
+            raise OutputLimitError(f"Model hit the output token limit ({max_tokens}); raise OLLAMA_MAX_OUTPUT_TOKENS.")
         return data["message"]["content"]
 
     def health(self) -> dict:

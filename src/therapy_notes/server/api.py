@@ -11,16 +11,20 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import soundfile as sf
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi.exception_handlers import http_exception_handler
 
 from ..common.audio import AudioDecodeError, load_audio
 from .jobs import DONE, ERROR, JobStore
+from .logutil import mark_safe_message
 from .pipeline import Services, process_audio
 from .speakers.enrollment import EnrollmentError, build_profile
 from .speakers.profiles import ProfileError
 from .worker import Worker
 
 log = logging.getLogger(__name__)
+
+mark_safe_message(AudioDecodeError, EnrollmentError, ProfileError)
 
 MAX_TRACKS = 4
 TEST_CLIP_MAX_S = 90
@@ -80,6 +84,19 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
 
     app = FastAPI(title="Therapy Notes Server", version="2", lifespan=lifespan)
     app.state.worker = worker
+
+    # Not-ready/not-found answers to status polls are routine; everything else
+    # (bad token, too large, bad audio, enrollment rejected) is worth a line.
+    _ROUTINE = {"not_ready", "not_found"}
+
+    @app.exception_handler(HTTPException)
+    async def _log_rejection(request: Request, exc: HTTPException):
+        code = exc.detail.get("error") if isinstance(exc.detail, dict) else None
+        if code not in _ROUTINE:
+            client = request.client.host if request.client else "?"
+            log.warning("%s %s from %s rejected: %d %s", request.method, request.url.path, client,
+                        exc.status_code, code or exc.detail)
+        return await http_exception_handler(request, exc)
 
     def current_user(authorization: str = Header(default="")) -> str:
         scheme, _, token = authorization.partition(" ")
@@ -159,8 +176,10 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
                     lib_version=_lib_version(),
                 )
             except EnrollmentError as exc:
+                log.info("enrollment for %s rejected: %s %s", user_id, exc.code, exc.details)
                 raise _err(422, exc.code, str(exc), **exc.details)
         saved = services.profiles.save(profile)
+        log.info("voice profile %s for %s: %s", "replaced" if existing else "enrolled", user_id, profile.quality)
         if existing is not None:
             response.status_code = 200
         return {**saved.public(), "replaced": existing is not None}
@@ -169,6 +188,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
     def delete_profile(user_id: str = Depends(current_user)):
         if not services.profiles.delete(user_id):
             raise _err(404, "no_profile", "No voice profile enrolled")
+        log.info("voice profile deleted for %s", user_id)
         return Response(status_code=204)
 
     # ── Session jobs ──────────────────────────────────────────────────────────
@@ -196,6 +216,9 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
             jobs.delete(job.id)
             raise
         jobs.enqueue(job.id)
+        sizes = ", ".join(f"{(jobs.job_dir(job.id) / n).stat().st_size / (1 << 20):.1f} MB" for n in names)
+        log.info("job %s received from %s: %d track(s) [%s], couples=%s, session_date=%s, %d job(s) queued or running",
+                 job.id[:8], user_id, len(names), sizes, couples, session_date, jobs.queue_length())
         return jobs.get(job.id).public()
 
     def _own_job(job_id: str, user_id: str):
@@ -223,6 +246,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
         if job.status == "running":
             raise _err(409, "job_running", "Wait for the job to finish before deleting it")
         jobs.delete(job_id)
+        log.info("job %s deleted by %s (was %s)", job_id[:8], user_id, job.status)
         return Response(status_code=204)
 
     # ── Setup-wizard helper: transcribe + label a short clip, no notes ─────────
@@ -233,6 +257,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
             path = _save_upload(audio, Path(td) / _safe_name(0, audio.filename), 20 << 20)
             if sf.info(str(path)).duration > TEST_CLIP_MAX_S:
                 raise _err(422, "too_long", f"Test clips must be under {TEST_CLIP_MAX_S}s")
+            log.info("transcribe-test from %s: %.0fs clip", user_id, sf.info(str(path)).duration)
             return process_audio(services, user_id=user_id, track_paths=[path], couples=False,
                                  generate_notes=False)
 

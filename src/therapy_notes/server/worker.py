@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 
 from .jobs import JobStore
+from .logutil import job_context, log_failure
 from .pipeline import Services, process_audio
 
 log = logging.getLogger(__name__)
@@ -38,11 +39,19 @@ class Worker:
             self._maybe_purge()
             job = self._jobs.claim_next(timeout=1.0)
             if job is not None:
-                self.run_job(job)
+                with job_context(job.id):
+                    self.run_job(job)
 
     def run_job(self, job) -> None:
         started = time.monotonic()
         job_dir = self._jobs.job_dir(job.id)
+        log.info("started: user %s, %d track(s), couples=%s, session_date=%s, %d waiting behind it",
+                 job.user_id, len(job.tracks), job.couples, job.session_date, self._jobs.queue_length() - 1)
+
+        def on_stage(stage: str) -> None:
+            log.info("stage: %s (%.0fs elapsed)", stage, time.monotonic() - started)
+            self._jobs.set_stage(job.id, stage)
+
         try:
             result = process_audio(
                 self._services,
@@ -50,14 +59,14 @@ class Worker:
                 track_paths=[job_dir / name for name in job.tracks],
                 couples=job.couples,
                 session_date=job.session_date or _local_date(job.created_at),
-                on_stage=lambda s: self._jobs.set_stage(job.id, s),
+                on_stage=on_stage,
                 on_progress=lambda detail, frac: self._jobs.set_progress(job.id, detail, frac),
             )
             self._jobs.finish(job.id, result)
-            log.info("job %s done in %.1fs", job.id, time.monotonic() - started)
+            log.info("done in %.0fs", time.monotonic() - started)
         except Exception as exc:  # noqa: BLE001
-            # Log the type only: messages could contain transcript text.
-            log.error("job %s failed: %s", job.id, type(exc).__name__)
+            # No raw message: it could contain transcript text (see logutil).
+            log_failure(log, f"failed after {time.monotonic() - started:.0f}s", exc)
             self._jobs.fail(job.id, f"{type(exc).__name__}: {exc}")
         finally:
             if not self._services.config.keep_job_audio:

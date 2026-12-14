@@ -6,6 +6,7 @@ the API, so model weights are loaded once per process.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -62,6 +63,31 @@ def resolve_profile(services: Services, user_id: str) -> tuple[VoiceProfile | No
     return profile, ID_OK, ""
 
 
+def _dbfs(x: np.ndarray) -> str:
+    rms = float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if len(x) else 0.0
+    return f"{20 * np.log10(rms):.0f}" if rms > 0 else "-inf"
+
+
+def _dbfs_peak(x: np.ndarray) -> str:
+    peak = float(np.max(np.abs(x))) if len(x) else 0.0
+    return f"{20 * np.log10(peak):.0f}" if peak > 0 else "-inf"
+
+
+def _log_speakers(lab: SpeakerLabeling, keys, enrolled_name: str, n_turns: int) -> None:
+    """Speaker-ID outcome: status, each cluster's score, and how many words got a label."""
+    log.info("speaker id: %s, %d speech windows, %d cluster(s)", lab.status, len(lab.windows), len(lab.clusters))
+    for c in lab.clusters:
+        score = "n/a" if c.score is None else f"{c.score:.3f}"
+        log.info("  cluster %d -> %s (%s): score %s, %.0fs speech, tracks %s",
+                 c.id, c.key.label(enrolled_name), c.reason, score, c.speech_s, c.tracks)
+    counts: dict[str, int] = {}
+    for k in keys:
+        label = k.label(enrolled_name)
+        counts[label] = counts.get(label, 0) + 1
+    log.info("words by speaker: %s; %d turns", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none",
+             n_turns)
+
+
 def _labeling_json(lab: SpeakerLabeling, enrolled_name: str, cfg) -> dict:
     return {
         "status": lab.status,
@@ -99,7 +125,11 @@ def process_audio(
     profile, id_status, id_message = resolve_profile(services, user_id)
     enrolled_name = (profile.display_name if profile else None) or DEFAULT_ENROLLED_NAME
 
+    log.info("speaker profile: %s", id_status)
     tracks: list[np.ndarray] = [load_audio(p) for p in track_paths]
+    for i, audio in enumerate(tracks):
+        log.info("track %d: %.1f min, level %s dBFS (peak %s dBFS)", i, len(audio) / SAMPLE_RATE / 60,
+                 _dbfs(audio), _dbfs_peak(audio))
 
     on_stage("transcribing")
     words = []
@@ -107,10 +137,16 @@ def process_audio(
     for i, audio in enumerate(tracks):
         detail = f"track {i + 1} of {n}" if n > 1 else None
         on_progress(detail, i / n)
-        words += services.asr.transcribe(
+        t0 = time.monotonic()
+        track_words = services.asr.transcribe(
             audio, track=i,
             on_progress=lambda frac, i=i, detail=detail: on_progress(detail, (i + frac) / n),
         )
+        log.info("track %d: %d words transcribed in %.0fs", i, len(track_words), time.monotonic() - t0)
+        if len(audio) > 60 * SAMPLE_RATE and not track_words:
+            log.warning("track %d: no words in %.1f min of audio (silent or wrong input device?)",
+                        i, len(audio) / SAMPLE_RATE / 60)
+        words += track_words
     services.asr.unload()  # free memory before the LLM loads
 
     on_stage("identifying_speakers")
@@ -128,6 +164,7 @@ def process_audio(
     keys = attribute_words(words, labeling.windows, cfg.speaker.word_agreement)
     turns = build_turns(words, keys)
     transcript = render_transcript(turns, enrolled_name)
+    _log_speakers(labeling, keys, enrolled_name, len(turns))
 
     notes = review = None
     if generate_notes:
@@ -148,6 +185,8 @@ def process_audio(
             )
             notes, review = rv.annotated(), rv.to_json()
             review["unannotated_notes"] = rv.note
+            log.info("note review: %d statements checked, %d flagged, evidence check %s",
+                     len(rv.statements), len(rv.flags), rv.evidence_check.split(":")[0])
 
     return {
         "notes": notes,

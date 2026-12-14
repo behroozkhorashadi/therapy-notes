@@ -12,6 +12,30 @@ import sys
 
 from .config import ServerConfig
 
+log = logging.getLogger(__name__)
+
+
+def setup_logging(cfg: ServerConfig) -> None:
+    from . import logutil
+
+    logutil.setup(cfg.data_dir / "server.log", level=cfg.log_level,
+                  max_mb=cfg.log_max_mb, backups=cfg.log_backups)
+
+
+def log_startup(cfg: ServerConfig, services) -> None:
+    """One summary of the settings that matter when diagnosing a job (no tokens)."""
+    log.info("asr=%s speaker_model=%s llm=%s num_ctx=%d max_output=%d review=%s/%s",
+             services.asr.name, services.embedder.model_id, cfg.ollama_model, cfg.ollama_num_ctx,
+             cfg.ollama_max_output_tokens, cfg.review_notes, cfg.review_evidence_check)
+    log.info("users=%s keep_job_audio=%s result_retention_days=%d max_upload_mb=%d",
+             sorted(set(cfg.tokens.values())), cfg.keep_job_audio, cfg.result_retention_days, cfg.max_upload_mb)
+    llm = services.notes.health()
+    if not llm.get("reachable"):
+        log.warning("Ollama is not reachable at %s (%s); notes will fail until it is running",
+                    cfg.ollama_base_url, llm.get("error"))
+    elif not llm.get("model_installed"):
+        log.warning("Ollama model %s is not installed; run: ollama pull %s", cfg.ollama_model, cfg.ollama_model)
+
 
 def build_services(cfg: ServerConfig):
     from .asr import make_asr
@@ -67,9 +91,9 @@ def main() -> None:
         # No outbound requests at runtime (Hugging Face otherwise checks for
         # new model revisions on every load). Must be set before HF imports.
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = ServerConfig()
     if args.download_models:
+        logging.basicConfig(level=logging.INFO)
         cfg.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         download_models(cfg, with_parakeet=args.with_parakeet)
         return
@@ -78,6 +102,7 @@ def main() -> None:
         for e in errors:
             print(f"[config] {e}", file=sys.stderr)
         sys.exit(1)
+    setup_logging(cfg)
 
     import uvicorn
 
@@ -87,7 +112,10 @@ def main() -> None:
     services = build_services(cfg)
     services.embedder.load()  # load weights once at startup, not per request
     app = create_app(services, JobStore(cfg.data_dir))
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    log.info("server starting on %s:%s (log file: %s)", cfg.host, cfg.port, cfg.data_dir / "server.log")
+    log_startup(cfg, services)
+    # log_config=None: let uvicorn's loggers propagate to our handlers.
+    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info", log_config=None)
 
 
 if __name__ == "__main__":

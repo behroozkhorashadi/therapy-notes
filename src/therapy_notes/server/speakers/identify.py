@@ -24,6 +24,8 @@ import string
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from ..logutil import log_failure
 from scipy.cluster.hierarchy import fcluster, linkage
 
 from ...common.audio import SAMPLE_RATE
@@ -172,7 +174,7 @@ def label_speakers(
         if emb.shape != (len(windows), embedder.dim) or not np.all(np.isfinite(emb)):
             raise RuntimeError(f"bad embedding output shape {emb.shape}")
     except Exception as exc:  # noqa: BLE001 — model failure ⇒ Unknown, never Other
-        log.exception("speaker embedding failed")
+        log_failure(log, "speaker embedding failed; all speakers will be Unknown", exc, logging.WARNING)
         for w in windows:
             w.reason = "embedding_failed"
         return SpeakerLabeling(
