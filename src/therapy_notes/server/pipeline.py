@@ -19,6 +19,7 @@ from .config import ServerConfig
 from .notes import NoteGenerator
 from .review import TurnText, fill_known_fields, review_note
 from .speakers.align import attribute_words, build_turns, render_transcript
+from .speakers.echo import remove_cross_track_echo
 from .speakers.identify import (
     ID_INCOMPATIBLE,
     ID_NO_PROFILE,
@@ -176,6 +177,15 @@ def process_audio(
                         i, len(audio) / SAMPLE_RATE / 60)
         words += track_words
     services.asr.unload()  # free memory before the LLM loads
+    if len(tracks) > 1:
+        words, echo = remove_cross_track_echo(words, tracks, SAMPLE_RATE)
+        if echo.removed:
+            per_track = ", ".join(f"track {t}: {n}" for t, n in sorted(echo.removed_by_track.items()))
+            log.warning("echo: removed %d words heard on both tracks (%s; median offset %+.2fs); "
+                        "the mic is picking up the call audio, use headphones", echo.removed, per_track,
+                        echo.median_offset_s)
+        else:
+            log.info("echo: no words heard on both tracks")
 
     on_stage("identifying_speakers")
     labeling = label_speakers(
