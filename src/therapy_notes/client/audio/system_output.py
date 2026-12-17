@@ -34,6 +34,10 @@ _STREAMS = _fourcc("stm#")
 _SCOPE_GLOBAL = _fourcc("glob")
 _SCOPE_OUTPUT = _fourcc("outp")
 _ELEMENT_MAIN = 0
+_SUB_DEVICES = _fourcc("agrp")      # active sub-devices of a Multi-Output / aggregate device
+_VIRTUAL_VOLUME = _fourcc("vmvc")   # what the volume keys move: one 0–1 value for the device
+_VOLUME = _fourcc("volm")           # per-element volume, for devices without the virtual one
+_MUTE = _fourcc("mute")
 _UTF8 = 0x08000100
 
 
@@ -160,6 +164,108 @@ def set_default_output(name: str) -> bool:
     except Exception:  # noqa: BLE001
         log.warning("could not set default output", exc_info=True)
     return False
+
+
+# ── Volume ────────────────────────────────────────────────────────────────────
+#
+# macOS disables the volume keys and the menu-bar slider while a Multi-Output
+# Device is the default output. Its sub-devices (the speakers or headphones)
+# still have their own volume, so the app offers a slider that sets it there.
+# The loopback sub-device is never touched: its level is the recording level.
+
+
+def _get_f32(dev: int, selector: int, element: int) -> float | None:
+    val = ctypes.c_float(0)
+    io = ctypes.c_uint32(4)
+    a = _Address(selector, _SCOPE_OUTPUT, element)
+    if _ca.AudioObjectGetPropertyData(dev, ctypes.byref(a), 0, None, ctypes.byref(io), ctypes.byref(val)) != 0:
+        return None
+    return float(val.value)
+
+
+def _set_f32(dev: int, selector: int, element: int, value: float) -> bool:
+    val = ctypes.c_float(value)
+    a = _Address(selector, _SCOPE_OUTPUT, element)
+    return _ca.AudioObjectSetPropertyData(dev, ctypes.byref(a), 0, None, 4, ctypes.byref(val)) == 0
+
+
+def _unmute(dev: int) -> None:
+    for element in (0, 1, 2):
+        val = ctypes.c_uint32(0)
+        a = _Address(_MUTE, _SCOPE_OUTPUT, element)
+        _ca.AudioObjectSetPropertyData(dev, ctypes.byref(a), 0, None, 4, ctypes.byref(val))
+
+
+def _device_volume(dev: int) -> float | None:
+    for selector, elements in ((_VIRTUAL_VOLUME, (0,)), (_VOLUME, (0,)), (_VOLUME, (1, 2))):
+        values = [v for e in elements if (v := _get_f32(dev, selector, e)) is not None]
+        if values:
+            return max(values)
+    return None
+
+
+def _set_device_volume(dev: int, value: float) -> bool:
+    for selector, elements in ((_VIRTUAL_VOLUME, (0,)), (_VOLUME, (0,)), (_VOLUME, (1, 2))):
+        if any([_set_f32(dev, selector, e, value) for e in elements]):
+            if value > 0:
+                _unmute(dev)
+            return True
+    return False
+
+
+def _sub_devices(dev: int) -> list[int]:
+    size = _data_size(dev, _SUB_DEVICES)
+    if not size:
+        return []
+    ids = (ctypes.c_uint32 * (size // 4))()
+    io = ctypes.c_uint32(size)
+    a = _addr(_SUB_DEVICES)
+    if _ca.AudioObjectGetPropertyData(dev, ctypes.byref(a), 0, None, ctypes.byref(io), ids) != 0:
+        return []
+    return list(ids)[: io.value // 4]
+
+
+def _is_capture(name: str | None, exclude: tuple[str, ...]) -> bool:
+    name = (name or "").lower()
+    return "blackhole" in name or any(x and x.lower() in name for x in exclude)
+
+
+def _listening_devices(exclude: tuple[str, ...]) -> list[int]:
+    """The device(s) the user actually hears through the current output."""
+    dev = _default_output_id()
+    if not dev:
+        return []
+    subs = _sub_devices(dev)
+    if not subs:
+        return [] if _is_capture(_device_name(dev), exclude) else [dev]
+    return [d for d in subs if not _is_capture(_device_name(d), exclude) and _device_volume(d) is not None]
+
+
+def output_volume(exclude: tuple[str, ...] = ()) -> float | None:
+    """Listening volume (0–1) of the current output, or None if it can't be read.
+
+    *exclude* names capture devices (the loopback) whose level must stay as is.
+    """
+    if not available():
+        return None
+    try:
+        values = [v for d in _listening_devices(exclude) if (v := _device_volume(d)) is not None]
+        return max(values) if values else None
+    except Exception:  # noqa: BLE001
+        log.warning("could not read output volume", exc_info=True)
+        return None
+
+
+def set_output_volume(value: float, exclude: tuple[str, ...] = ()) -> bool:
+    """Set the listening volume (0–1) of the current output. True if any device took it."""
+    if not available():
+        return False
+    value = min(1.0, max(0.0, value))
+    try:
+        return any([_set_device_volume(d, value) for d in _listening_devices(exclude)])
+    except Exception:  # noqa: BLE001
+        log.warning("could not set output volume", exc_info=True)
+        return False
 
 
 @dataclass

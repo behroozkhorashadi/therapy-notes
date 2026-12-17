@@ -16,6 +16,7 @@ from fastapi.exception_handlers import http_exception_handler
 
 from ..common.audio import AudioDecodeError, load_audio
 from .client_logs import ClientLogBatch, ClientLogSink
+from .feedback import FeedbackIn, FeedbackStore
 from .jobs import DONE, ERROR, JobStore
 from .logutil import mark_safe_message
 from .pipeline import Services, process_audio
@@ -72,6 +73,7 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
     worker = Worker(services, jobs)
     max_bytes = cfg.max_upload_mb << 20
     client_logs = ClientLogSink(cfg.data_dir, max_mb=cfg.log_max_mb, backups=cfg.log_backups)
+    feedback = FeedbackStore(cfg.data_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -115,6 +117,16 @@ def create_app(services: Services, jobs: JobStore, *, run_worker: bool = True) -
     def receive_client_logs(batch: ClientLogBatch, user_id: str = Depends(current_user)):
         client_logs.write(user_id, batch)
         return Response(status_code=204)
+
+    @app.post("/v1/feedback", status_code=201)
+    def receive_feedback(item: FeedbackIn, user_id: str = Depends(current_user)):
+        if not item.text.strip():
+            raise _err(422, "empty_feedback", "Feedback text is empty")
+        feedback_id = feedback.add(user_id, item)
+        # The text may mention a session, so only its id and size reach the log.
+        log.info("feedback %s received from %s@%s (%d chars); see feedback.jsonl",
+                    feedback_id, user_id, item.host or "?", len(item.text.strip()))
+        return {"id": feedback_id}
 
     # ── Health ────────────────────────────────────────────────────────────────
 

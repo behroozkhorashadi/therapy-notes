@@ -522,6 +522,46 @@ def test_client_logging_reaches_server_end_to_end(client, tmp_path, monkeypatch)
     assert "uploaded in 41s" in (tmp_path / "logs" / "client.log").read_text()  # local copy too
 
 
+def test_feedback_is_stored_but_its_text_stays_out_of_the_log(client, caplog):
+    import logging
+
+    assert client.post("/v1/feedback", json={"text": "hi"}).status_code == 401
+    assert client.post("/v1/feedback", headers=AUTH_A, json={"text": "   "}).status_code == 422
+    assert client.post("/v1/feedback", headers=AUTH_A, json={"text": "x" * 4001}).status_code == 422
+    with caplog.at_level(logging.INFO):
+        r = client.post("/v1/feedback", headers=AUTH_A,
+                        json={"text": "volume keys did nothing", "host": "laptop", "app_version": "0.1.0+abc"})
+    assert r.status_code == 201
+    lines = (client.services.config.data_dir / "feedback.jsonl").read_text().splitlines()
+    assert len(lines) == 1
+    saved = json.loads(lines[0])
+    assert saved["id"] == r.json()["id"] and saved["user"] == "therapist" and saved["host"] == "laptop"
+    assert saved["text"] == "volume keys did nothing"
+    assert r.json()["id"] in caplog.text and "volume keys" not in caplog.text
+
+
+def test_feedback_outbox_keeps_messages_until_the_server_takes_them(client, tmp_path):
+    from therapy_notes.client.feedback import FeedbackOutbox
+
+    up = False
+
+    def send(item):
+        if not up:
+            raise ConnectionError("down")
+        assert client.post("/v1/feedback", headers=AUTH_A, json=item).status_code == 201
+
+    outbox = FeedbackOutbox(tmp_path / "logs" / "feedback_outbox.jsonl", send)
+    assert outbox.submit("recording failed") is False
+    assert outbox.submit("second note") is False
+    assert outbox.pending() == 2
+    up = True
+    assert outbox.flush() is True
+    assert outbox.pending() == 0 and not outbox.path.exists()
+    texts = [json.loads(line)["text"]
+             for line in (client.services.config.data_dir / "feedback.jsonl").read_text().splitlines()]
+    assert texts == ["recording failed", "second note"]
+
+
 # ── Self-healing ──────────────────────────────────────────────────────────────
 
 

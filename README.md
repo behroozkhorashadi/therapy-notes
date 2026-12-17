@@ -79,6 +79,15 @@ Clients send their own diagnostic logs (same rules: no session content) every
 minute, sooner after a warning. They are kept in `server_data/client.log` with
 the same size limits; their warnings and errors also appear in `server.log`.
 
+### Feedback
+
+**Report a problem** at the bottom of the app sends a short message to the
+server, where it is added to `server_data/feedback.jsonl` (one JSON object per
+line: id, time, host, app version, text). A message written while the server is
+unreachable is kept on the client and sent at the next health check. The text
+is free-form, so it is stored only in that file; `server.log` records the id
+and length.
+
 ### Self-healing
 
 | Problem | What happens |

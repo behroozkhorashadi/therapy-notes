@@ -148,6 +148,11 @@ class ServerAPI:
         """Upload diagnostic log records (see client/logship.py)."""
         _raise_for(self._client.post("/v1/client-logs", json=batch))
 
+    def send_feedback(self, item: dict) -> dict:
+        resp = self._client.post("/v1/feedback", json=item)
+        _raise_for(resp)
+        return resp.json()
+
     def transcribe_test(self, audio: Path) -> dict:
         with audio.open("rb") as fh:
             resp = self._client.post("/v1/transcribe-test", files={"audio": (audio.name, fh)}, timeout=300.0)

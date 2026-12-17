@@ -19,16 +19,18 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from ..audio.recorder import AudioRecorder
-from ..audio.system_output import SessionOutput
+from ..audio.system_output import SessionOutput, output_volume, set_output_volume
 from ...common.logsafe import log_failure
 from .. import health
 from ..config import config
+from ..feedback import MAX_TEXT, FeedbackOutbox
 from ..server_api import ServerAPI
 from ..uploader import Callbacks, SessionUploader
 from .sessions_window import SessionsWindow
@@ -80,6 +82,7 @@ class _Signals(QObject):
     finished = pyqtSignal(str, str)   # notes text, notes file path
     error = pyqtSignal(str, str)      # session dir, message
     health = pyqtSignal(str, str)     # level, text (see client/health.py)
+    feedback = pyqtSignal(bool)       # True = the server has it; False = saved, will send later
 
 
 class TherapyNotesApp(QWidget):
@@ -111,6 +114,8 @@ class TherapyNotesApp(QWidget):
         self._signals.finished.connect(self._on_done)
         self._signals.error.connect(self._on_error)
         self._signals.health.connect(self._on_health)
+        self._signals.feedback.connect(self._on_feedback_sent)
+        self._feedback = FeedbackOutbox(config.log_dir / "feedback_outbox.jsonl", _send_feedback)
         self._uploader = SessionUploader(
             lambda: ServerAPI(config.server_url, config.server_token),
             Callbacks(
@@ -191,6 +196,30 @@ class TherapyNotesApp(QWidget):
         self._couples_cb.setSizePolicy(keep_space)
         layout.addWidget(self._couples_cb, alignment=Qt.AlignmentFlag.AlignHCenter)
 
+        # Call volume. macOS turns the volume keys off while sound goes to the
+        # Multi-Output Device, so during a session this slider replaces them.
+        self._volume_row = QWidget()
+        vol = QHBoxLayout(self._volume_row)
+        vol.setContentsMargins(0, 0, 0, 0)
+        vol.setSpacing(8)
+        vol_lbl = QLabel("Call volume")
+        vol_lbl.setStyleSheet("color: gray; font-size: 11px;")
+        self._volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setPageStep(10)
+        self._volume_slider.setToolTip("The keyboard volume keys don't work during a session — use this instead")
+        self._volume_slider.valueChanged.connect(self._on_volume_changed)
+        self._volume_slider.sliderReleased.connect(self._log_volume)
+        self._volume_pct = QLabel()
+        self._volume_pct.setStyleSheet("color: gray; font-size: 11px;")
+        self._volume_pct.setFixedWidth(34)
+        self._volume_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vol.addWidget(vol_lbl)
+        vol.addWidget(self._volume_slider, 1)
+        vol.addWidget(self._volume_pct)
+        self._volume_row.setVisible(False)
+        layout.addWidget(self._volume_row)
+
         # Recording problems: part of the primary task, so above the divider.
         self._warning_lbl = QLabel()
         self._warning_lbl.setWordWrap(True)
@@ -223,14 +252,19 @@ class TherapyNotesApp(QWidget):
         self._setup_btn.setStyleSheet(_LINK)
         self._setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._setup_btn.clicked.connect(self._open_setup)
-        dot = QLabel("·")
-        dot.setStyleSheet("color: gray; font-size: 11px;")
+        self._feedback_btn = QPushButton("Report a problem")
+        self._feedback_btn.setStyleSheet(_LINK)
+        self._feedback_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._feedback_btn.clicked.connect(self._open_feedback)
         footer = QHBoxLayout()
         footer.setSpacing(4)
         footer.addStretch()
-        footer.addWidget(self._sessions_btn)
-        footer.addWidget(dot)
-        footer.addWidget(self._setup_btn)
+        for i, btn in enumerate((self._sessions_btn, self._setup_btn, self._feedback_btn)):
+            if i:
+                dot = QLabel("·")
+                dot.setStyleSheet("color: gray; font-size: 11px;")
+                footer.addWidget(dot)
+            footer.addWidget(btn)
         footer.addStretch()
         layout.addLayout(footer)
 
@@ -250,6 +284,58 @@ class TherapyNotesApp(QWidget):
     def _open_setup(self) -> None:
         win = SetupWindow(self)
         win.exec()
+
+    # ── Feedback ──────────────────────────────────────────────────────────────
+
+    def _open_feedback(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Report a problem")
+        dialog.resize(440, 300)
+        layout = QVBoxLayout(dialog)
+        intro = QLabel("What went wrong, or what would you like changed? It goes straight to Behrooz, "
+                       "along with the app's diagnostic log.\nPlease don't include client names or what "
+                       "was said in a session.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        box = QTextEdit()
+        box.setAcceptRichText(False)
+        box.setPlaceholderText("e.g. I couldn't turn the volume up during the call")
+        layout.addWidget(box)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(dialog.reject)
+        send = QPushButton("Send")
+        send.setDefault(True)
+        send.setEnabled(False)
+        box.textChanged.connect(lambda: send.setEnabled(bool(box.toPlainText().strip())))
+        send.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(send)
+        layout.addLayout(buttons)
+        box.setFocus()
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        text = box.toPlainText().strip()[:MAX_TEXT]
+        if not text:
+            return
+        self._last_result = ("done", "Sending feedback…")
+        self._render_activity()
+
+        def work() -> None:
+            try:
+                ok = self._feedback.submit(text)
+            except Exception as exc:  # noqa: BLE001 — e.g. disk full
+                log_failure(log, "could not save feedback", exc)
+                ok = False
+            self._signals.feedback.emit(ok)
+
+        threading.Thread(target=work, name="feedback", daemon=True).start()
+
+    def _on_feedback_sent(self, ok: bool) -> None:
+        self._last_result = ("done", "✓  Feedback sent — thank you" if ok else
+                             "Feedback saved — it will send when the server is reachable")
+        self._render_activity()
 
     def _open_sessions_window(self) -> None:
         config.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -305,6 +391,7 @@ class TherapyNotesApp(QWidget):
         self._state_lbl.setStyleSheet(_STATE_RECORDING)
         self._timer_lbl.setText(self._fmt(0))
         self._tick_timer.start()
+        self._sync_volume(log_it=True)
         self._render_warning()
         self._render_activity()
 
@@ -317,6 +404,7 @@ class TherapyNotesApp(QWidget):
         if self._output:
             self._output.restore()
         self._output_warning = self._silence_warning = ""
+        self._volume_row.setVisible(False)
         self._render_warning()
 
         # Reset immediately so the next session can start right away.
@@ -350,6 +438,7 @@ class TherapyNotesApp(QWidget):
         """Catch an unrouted client track while the session can still be saved."""
         if self._output and self._elapsed % OUTPUT_CHECK_EVERY_S == 0:
             self._output_warning = self._output.check().message
+            self._sync_volume()  # headphones plugged in mid-session have their own level
         if self._recorder.has_loopback:
             if self._recorder.loopback_peak > 0:
                 self._silence_warning = ""
@@ -359,6 +448,38 @@ class TherapyNotesApp(QWidget):
                     f"In Zoom → Settings → Audio, set Speaker to 'Same as System' or "
                     f"'{config.system_output_device}'.")
         self._render_warning()
+
+    # ── Call volume ───────────────────────────────────────────────────────────
+
+    def _volume_exclude(self) -> tuple[str, ...]:
+        return (config.audio_loopback_device,) if config.audio_loopback_device else ()
+
+    def _sync_volume(self, log_it: bool = False) -> None:
+        """Show the slider at the speakers' current level (hidden if it can't be read)."""
+        if not self._output or self._volume_slider.isSliderDown():
+            return
+        level = output_volume(self._volume_exclude())
+        if log_it:
+            log.info("call volume control: %s", "unavailable" if level is None else f"{level:.0%}")
+        was_visible = self._volume_row.isVisible()
+        self._volume_row.setVisible(level is not None)
+        if level is not None:
+            self._volume_slider.blockSignals(True)
+            self._volume_slider.setValue(round(level * 100))
+            self._volume_slider.blockSignals(False)
+            self._volume_pct.setText(f"{round(level * 100)}%")
+        if was_visible != self._volume_row.isVisible():
+            self.setFixedHeight(self.sizeHint().height())
+
+    def _on_volume_changed(self, value: int) -> None:
+        self._volume_pct.setText(f"{value}%")
+        if not set_output_volume(value / 100, self._volume_exclude()):
+            log.warning("could not set call volume to %d%%", value)
+        elif not self._volume_slider.isSliderDown():
+            self._log_volume()  # keyboard or click; drags are logged once on release
+
+    def _log_volume(self) -> None:
+        log.info("call volume set to %d%%", self._volume_slider.value())
 
     def _render_warning(self) -> None:
         # A wrong output explains the silence too, so show it alone when present.
@@ -370,7 +491,7 @@ class TherapyNotesApp(QWidget):
                 log.info("recording warning cleared at %d:%02d", *divmod(self._elapsed, 60))
             self._warning_lbl.setText(text)
             self._warning_lbl.setVisible(bool(text))
-            self.setFixedHeight(self.sizeHint().height())
+        self.setFixedHeight(self.sizeHint().height())
 
     # ── Server health ─────────────────────────────────────────────────────────
 
@@ -382,6 +503,8 @@ class TherapyNotesApp(QWidget):
         def work() -> None:
             try:
                 level, text = health.check(lambda: ServerAPI(config.server_url, config.server_token, timeout=10.0))
+                if level != health.ERROR and self._feedback.pending():
+                    self._feedback.flush()  # feedback written while the server was unreachable
             finally:
                 self._health_running = False
             self._signals.health.emit(level, text)
@@ -504,6 +627,14 @@ def _send_logs(batch: dict) -> None:
     api = ServerAPI(config.server_url, config.server_token, timeout=15.0)  # current settings each time
     try:
         api.send_logs(batch)
+    finally:
+        api.close()
+
+
+def _send_feedback(item: dict) -> None:
+    api = ServerAPI(config.server_url, config.server_token, timeout=15.0)
+    try:
+        api.send_feedback(item)
     finally:
         api.close()
 
